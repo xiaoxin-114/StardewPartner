@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+frontend/node_modules/
+frontend/dist/
+.env
+*.sqlite3*
+data/
+
+# 本机联调记录与需求归档
+/docs/main/stardew-partner-stage1/context-snapshot.md
+/docs/main/stardew-partner-stage1/requirement.md
