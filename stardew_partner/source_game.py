@@ -74,7 +74,7 @@ class SmapiIdentity:
         self._discard_partial = False
 
     def _accept_line(self, line: bytes) -> None:
-        text = line.decode("utf-8-sig", errors="replace")
+        text = line.rstrip(b"\r\n").decode("utf-8-sig", errors="replace")
         loaded = _LOG_LOADED.search(text)
         marker = sha256(repr((self._file, self._offset)).encode() + line).hexdigest()[:24]
         if loaded:

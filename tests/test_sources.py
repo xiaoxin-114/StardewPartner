@@ -38,6 +38,16 @@ def test_log_epoch_is_based_on_each_load_and_complete_line(tmp_path):
     assert tracker.read() == GameIdentity("loaded", "新农场_456", 5)
 
 
+def test_save_name_at_end_of_windows_log_line(tmp_path):
+    log = tmp_path / "SMAPI-latest.txt"
+    log.write_bytes(b"Context: loaded save 'Farm_123'\r\n")
+    tracker = SmapiIdentity(log)
+    assert tracker.read() == GameIdentity("loaded", "Farm_123", 1)
+    with log.open("ab") as handle:
+        handle.write(b"Context: loaded save 'Farm_456'\r\n")
+    assert tracker.read() == GameIdentity("loaded", "Farm_456", 2)
+
+
 def test_observation_projection_keeps_evidence_only():
     raw = {
         "GameState": {"Time": 620, "DayOfMonth": 12, "Season": "spring", "Year": 1},
