@@ -17,7 +17,7 @@ interface PendingTurn {
 export interface TurnFailure {
   request: TurnRequest
   message: string
-  receipts?: Turn['receipts']
+  turn?: Turn
 }
 
 function mergeMessages(first: Message[], second: Message[]): Message[] {
@@ -40,6 +40,9 @@ export function useChat(saveId: string | null) {
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [conversationCursor, setConversationCursor] = useState<string | number | null>(null)
   const [pending, setPending] = useState<PendingTurn | null>(null)
+  const [progress, setProgress] = useState<Turn | null>(null)
+  const [pollError, setPollError] = useState('')
+  const [pollAttempt, setPollAttempt] = useState(0)
   const [failure, setFailure] = useState<TurnFailure | null>(null)
   const [error, setError] = useState('')
 
@@ -64,9 +67,22 @@ export function useChat(saveId: string | null) {
     if (!id) return
     const result = await api<PageResult<Message>>(`/conversations/${pathId(id)}/messages?limit=30`)
     if (current.current !== id || scopeVersion.current !== version) return
+    setError('')
     if (reset) {
       setMessages(result.items)
       setBefore(result.next_before_seq ?? result.before_seq ?? null)
+      const running = [...result.items].reverse().find((item) =>
+        item.role === 'user' && item.request_id && (item.status === 'running' || item.status === 'pending'))
+      if (running?.request_id && !posting.current) {
+        posting.current = true
+        setProgress(null)
+        setPollError('')
+        setFailure(null)
+        setPending({ turn_id: running.id, request: {
+          conversation_id: id, request_id: running.request_id, text: running.text,
+          ...(running.reply_to_notice_id ? { reply_to_notice_id: running.reply_to_notice_id } : {}),
+        } })
+      }
     } else {
       setMessages((existing) => mergeMessages(existing, result.items))
     }
@@ -105,6 +121,8 @@ export function useChat(saveId: string | null) {
     const version = ++scopeVersion.current
     posting.current = false
     setPending(null)
+    setProgress(null)
+    setPollError('')
     setFailure(null)
     setError('')
     setConversationList([])
@@ -144,11 +162,14 @@ export function useChat(saveId: string | null) {
     posting.current = true
     setFailure(null)
     setError('')
+    setProgress(null)
+    setPollError('')
     setPending({ request })
     try {
       const info = await api<Turn>('/turns', 'POST', retry ? { ...request, retry: true } : request)
       if (scopeVersion.current !== version) return false
       if (!info.turn_id) throw new Error('服务没有返回轮次编号。')
+      setProgress(info)
       setPending({ request, turn_id: info.turn_id })
       void syncHistory().catch(() => undefined)
       return true
@@ -164,6 +185,7 @@ export function useChat(saveId: string | null) {
   useEffect(() => {
     if (!pending?.turn_id) return
     const turnId = pending.turn_id
+    const request = pending.request
     const version = scopeVersion.current
     const active = () => alive && scopeVersion.current === version
     let alive = true
@@ -171,62 +193,63 @@ export function useChat(saveId: string | null) {
     let failures = 0
     const schedule = (delay: number) => { timer = window.setTimeout(poll, delay) }
     async function poll() {
+      let result: Turn
       try {
-        const result = await api<Turn>(`/turns/${pathId(turnId)}`)
-        if (!active()) return
-        failures = 0
-        if (result.status === 'pending' || result.status === 'running') {
-          schedule(650)
-          return
-        }
-        try {
-          const id = pending!.request.conversation_id
-          const page = await api<PageResult<Message>>(`/conversations/${pathId(id)}/messages?limit=30`)
-          if (active() && current.current === id) {
-            const items = [...page.items]
-            const fromTail = [...items].reverse().find((item) => item.role === 'assistant' && item.request_id === pending!.request.request_id)
-            const replyText = typeof result.reply === 'string' ? result.reply : result.reply?.text ?? result.reply?.content
-            const answer = fromTail ?? (replyText ? [...items].reverse().find((item) => item.role === 'assistant' && item.text === replyText) : undefined)
-            if (answer) {
-              answer.sources = result.sources ?? answer.sources
-              answer.receipts = result.receipts ?? answer.receipts
-            } else if (replyText && result.status === 'completed') {
-              const last = items.at(-1)?.message_seq ?? 0
-              items.push({ id: `reply-${turnId}`, role: 'assistant', text: replyText, message_seq: last + 0.5, sources: result.sources ?? undefined, receipts: result.receipts ?? undefined })
-            }
-            setMessages((existing) => mergeMessages(existing, items))
-          }
-        } catch {
-          if (active()) setError('回答已返回，刷新会话后可以重新读取。')
-        }
-        if (!active()) return
-        if (result.status === 'failed' || result.status === 'superseded') {
-          setFailure({ request: pending!.request, message: errorMessage(result.error, '这次回答没有完成，可以重试。'), receipts: result.receipts })
-        }
-        posting.current = false
-        setPending(null)
-        void loadConversations()
+        result = await api<Turn>(`/turns/${pathId(turnId)}`)
       } catch (cause) {
         if (!active()) return
-        if (++failures < 4) {
-          schedule(1600)
+        if (cause instanceof ApiError && cause.status < 500 && cause.status !== 408 && cause.status !== 429) {
+          setError(`轮次 ${turnId} 查询已结束（HTTP ${cause.status}）。${cause.message}`)
+          posting.current = false
+          setPending(null)
           return
         }
-        setFailure({ request: pending!.request, message: errorMessage(cause) })
+        if (++failures >= 4) setPollError(errorMessage(cause))
+        schedule(failures >= 4 ? 6000 : 1600)
+        return
+      }
+      if (!active()) return
+      if (!result || !['pending', 'running', 'completed', 'failed', 'superseded'].includes(result.status)) {
+        setError(`轮次 ${turnId} 查询已结束。服务返回了无法识别的轮次状态。`)
         posting.current = false
         setPending(null)
+        return
       }
+      failures = 0
+      setProgress(result)
+      setPollError('')
+      if (result.status === 'pending' || result.status === 'running') {
+        schedule(650)
+        return
+      }
+      try {
+        const id = request.conversation_id
+        const page = await api<PageResult<Message>>(`/conversations/${pathId(id)}/messages?limit=30`)
+        if (active() && current.current === id) {
+          setMessages((existing) => mergeMessages(existing, page.items))
+        }
+      } catch {
+        if (active()) setError('回答已返回，刷新会话后可以重新读取。')
+      }
+      if (!active()) return
+      if (result.status === 'failed' || result.status === 'superseded') {
+        setFailure({ request, message: errorMessage(result.error, '这次回答没有完成。'), turn: result })
+      }
+      posting.current = false
+      setPending(null)
+      void loadConversations()
     }
     schedule(300)
     return () => {
       alive = false
       window.clearTimeout(timer)
     }
-  }, [pending, loadConversations])
+  }, [pending, pollAttempt, loadConversations])
 
   return {
     conversation, conversationList, conversationCursor, messages, before, switching, loadingOlder, loadingConversations,
-    pending, failure, error, openConversation, loadConversations, older, send, syncHistory,
+    pending, progress, pollError, resumePolling: () => setPollAttempt((value) => value + 1),
+    failure, error, openConversation, loadConversations, older, send, syncHistory,
   }
 }
 

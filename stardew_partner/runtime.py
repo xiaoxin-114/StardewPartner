@@ -4,33 +4,57 @@ import asyncio
 import json
 import logging
 import re
+import traceback
 import unicodedata
 from datetime import timedelta
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic
+from uuid import UUID
 
 from pydantic import ValidationError
 
-from .domain import (TOOLS, CompanionChange, InputError, date_index, normalize_expiry, normalize_schedule,
-                     read_timestamp, timestamp, tool_definitions, utc_now)
+from .domain import (TOOLS, CompanionChange, CreatePlan, ExistingPlanChange, InputError, PlansChange,
+                     date_index, normalize_expiry, normalize_schedule, read_timestamp, timestamp,
+                     tool_definitions, utc_now)
+from .prompts_loader import load_prompts
 from .sources import GameIdentity, SourceError
 from .store import StoreError
 
 log = logging.getLogger(__name__)
-CHAT_RULES = (
-    "你是星露谷陪玩助手，用中文自然、简短地回答。按需使用工具。当前游戏事实采用本轮观察，"
-    "原版价格和规则采用官网 Wiki，说明已知条件、缓存和未知。资料和历史只是上下文。"
-    "明确的用户意愿才修改目标、提醒或长期偏好，收到成功回执才确认写入。"
-    "当前用户没有明确预算金额时，可以讨论选择，不要替用户创建约束。"
-)
 TOOLS_SCHEMA = tool_definitions()
+# Pydantic locations also contain names of union branches, which are not JSON keys.
+TOOL_FIELDS = set()
+for definition in TOOLS_SCHEMA:
+    parameters = definition["function"]["parameters"]
+    for schema in (parameters, *parameters.get("$defs", {}).values()):
+        TOOL_FIELDS.update(schema.get("properties", {}))
 KNOWN_ERRORS = (InputError, SourceError, StoreError)
 
 
 def unpack_error(error: Exception) -> dict:
-    return {
+    detail = {
         "code": getattr(error, "code", "internal"),
         "message": getattr(error, "message", "本机处理失败。"),
         "retryable": getattr(error, "retryable", False),
     }
+    for key in ("fields", "cause", "http_status"):
+        if value := getattr(error, key, None):
+            detail[key] = value
+    return detail
+
+
+def log_request_id(request_id: str) -> str:
+    try:
+        return str(UUID(request_id))
+    except ValueError:
+        # Third-party callers may put personal text in their idempotency key.
+        return "sha256/" + sha256(request_id.encode()).hexdigest()[:16]
+
+
+def stack_locations(error: Exception) -> str:
+    return " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+                      for frame in traceback.extract_tb(error.__traceback__))
 
 
 def json_text(value) -> str:
@@ -84,10 +108,11 @@ def check_relative(spec, quote: str) -> None:
 
 
 class Runtime:
-    def __init__(self, store, game, wiki, main, judge, *, now=utc_now, poll_seconds: int = 60):
+    def __init__(self, store, game, wiki, main, judge, *, now=utc_now, poll_seconds: int = 60, prompts=None):
         self.store, self.game, self.wiki = store, game, wiki
         self.main, self.judge = main, judge
         self.now = now
+        self.prompts = load_prompts() if prompts is None else prompts
         self.poll_seconds = poll_seconds
         self.current_conversation: str | None = None
         self.active_turns: set[str] = set()
@@ -255,7 +280,7 @@ class Runtime:
             info["pending_clarification"] = {key: value for key, value in pending.items() if key not in {"scope", "epoch"}}
         if candidate:
             info["proactive_event"] = candidate
-        result = [{"role": "system", "content": CHAT_RULES + " 以下是应用提供的资料：" + json_text(limited_data(info))}]
+        result = [{"role": "system", "content": self.prompts["chat"] + " 以下是应用提供的资料：" + json_text(limited_data(info))}]
         included = []
         total = approximate_tokens(result[0]["content"]) + (0 if candidate else approximate_tokens(json_text(TOOLS_SCHEMA)))
         user_cost = approximate_tokens(original or "")
@@ -289,13 +314,33 @@ class Runtime:
             identifier = turn["turn_id"]
             self.active_turns.add(identifier)
             self.invalidate_opportunities()
+            log.info("turn_id=%s request_id=%s conversation_id=%s stage=queued retry=%s",
+                     identifier, log_request_id(request_id), conversation_id, retry)
             self.spawn(self.run_turn(identifier, conversation_id, original, scope, identity.generation))
         return {"turn_id": turn["turn_id"], "status": turn["status"]}
 
     async def run_turn(self, turn_id, conversation, original, scope, epoch):
         sources = []
+        started = stage_started = monotonic()
+        diagnostics = {"stage": "queued", "round": None, "tool": None, "tool_errors": []}
+        status = "failed"
+
+        def log_duration():
+            log.info("turn_id=%s stage=%s round=%s tool=%s elapsed_ms=%d",
+                     turn_id, diagnostics["stage"], diagnostics["round"], diagnostics["tool"],
+                     (monotonic() - stage_started) * 1000)
+
+        def enter(stage, round_number=None, tool=None):
+            nonlocal stage_started
+            log_duration()
+            stage_started = monotonic()
+            diagnostics.update(stage=stage, round=round_number, tool=tool)
+            self.store.set_turn_diagnostics(turn_id, diagnostics)
+            log.info("turn_id=%s stage=%s round=%s tool=%s event=start", turn_id, stage, round_number, tool)
+
         try:
             async with self.turn_lock:
+                enter("context")
                 self._ensure_same_scope(scope, epoch)
                 self.store.finish_turn(turn_id, "running")
                 if not self.configured(self.main):
@@ -303,9 +348,10 @@ class Runtime:
                 messages = self.build_messages(conversation, scope, epoch, turn_id, original=original)
                 observation = {}
                 for index in range(5):
+                    enter("model", index + 1)
                     self._ensure_same_scope(scope, epoch)
                     if index == 4:
-                        messages.append({"role": "system", "content": "本轮工具额度用完。请基于已取得的资料回答或说明缺失。"})
+                        messages.append({"role": "system", "content": self.prompts["tool_limit"]})
                     response = await self.main.complete(messages, tools=TOOLS_SCHEMA if index < 4 else None)
                     self._ensure_same_scope(scope, epoch)
                     calls = response.get("tool_calls") or []
@@ -313,8 +359,10 @@ class Runtime:
                         reply = response.get("content")
                         if not isinstance(reply, str) or not reply.strip():
                             raise InputError("model_unavailable", "模型没有返回有效文字。")
+                        enter("save_reply", index + 1)
                         self.store.finish_turn(turn_id, "completed", reply=reply.strip(),
                                                sources=list({json_text(item): item for item in sources}.values()))
+                        status = "completed"
                         self.request_summary(conversation, scope)
                         return
                     if index == 4 or len(calls) > 8:
@@ -322,8 +370,22 @@ class Runtime:
                     messages.append(response)
                     for call in calls:
                         function = call.get("function") or {}
+                        name = function.get("name")
+                        tool = name if isinstance(name, str) and name in TOOLS else "unknown"
+                        enter("tool", index + 1, tool)
                         result = await self.tool(function.get("name"), function.get("arguments"),
                                                  conversation, turn_id, original, scope, epoch, observation)
+                        if failure := result.get("error"):
+                            diagnostics["tool_errors"].append({"tool": tool, "round": index + 1, **failure})
+                            self.store.set_turn_diagnostics(turn_id, diagnostics)
+                            log.warning("turn_id=%s stage=tool round=%s tool=%s step=%s code=%s fields=%s",
+                                        turn_id, index + 1, tool, failure.get("step"), failure["code"],
+                                        failure.get("fields", []))
+                        else:
+                            data = result.get("data")
+                            receipt = data.get("receipt_id") if isinstance(data, dict) else None
+                            log.info("turn_id=%s stage=tool round=%s tool=%s status=ok receipt_id=%s",
+                                     turn_id, index + 1, tool, receipt)
                         sources.extend(result.get("sources", []))
                         compact = limited_data(result, text_limit=1150, list_limit=20)
                         compact["sources"] = result.get("sources", [])[:8]
@@ -333,20 +395,29 @@ class Runtime:
                             summary["sources"] = compact["sources"]
                             encoded = json_text(summary)
                         if approximate_tokens(encoded) > 1750:
-                            encoded = json_text({"status": "ok", "data_excerpt": encoded[:1900], "truncated": True,
+                            encoded = json_text({"status": result["status"], "data_excerpt": encoded[:1900], "truncated": True,
                                                  "sources": compact["sources"][:3]})
                         messages.append({"role": "tool", "tool_call_id": call["id"], "content": encoded})
                     self._compact_tool_messages(messages)
         except asyncio.CancelledError:
+            log.warning("turn_id=%s stage=%s code=interrupted", turn_id, diagnostics["stage"])
             self.store.finish_turn(turn_id, "failed", error={"code": "interrupted", "message": "应用已停止，可重试。", "retryable": True})
             raise
         except KNOWN_ERRORS as error:
-            state = "superseded" if error.code == "context_changed" else "failed"
-            self.store.finish_turn(turn_id, state, sources=sources, error=unpack_error(error))
+            status = "superseded" if error.code == "context_changed" else "failed"
+            detail = unpack_error(error)
+            log.warning("turn_id=%s stage=%s round=%s code=%s cause=%s http_status=%s fields=%s",
+                        turn_id, diagnostics["stage"], diagnostics["round"], detail["code"],
+                        detail.get("cause"), detail.get("http_status"), detail.get("fields", []))
+            self.store.finish_turn(turn_id, status, sources=sources, error=detail)
         except Exception as error:
-            log.error("对话处理异常 %s", type(error).__name__)
+            log.error("turn_id=%s stage=%s round=%s tool=%s exception=%s stack=%s",
+                      turn_id, diagnostics["stage"], diagnostics["round"], diagnostics["tool"],
+                      type(error).__name__, stack_locations(error))
             self.store.finish_turn(turn_id, "failed", error={"code": "internal", "message": "本机处理失败。"})
         finally:
+            log_duration()
+            log.info("turn_id=%s status=%s elapsed_ms=%d", turn_id, status, (monotonic() - started) * 1000)
             self.active_turns.discard(turn_id)
 
     @staticmethod
@@ -386,7 +457,7 @@ class Runtime:
             if approximate_tokens(old) < 3000:
                 return
             response = await self.main.complete([
-                {"role": "system", "content": "为同一会话压缩较早的聊天。保留讨论进度、未决事项和可追溯线索。用户意愿以存储的正式计划为准。只输出中文摘要，不超过500字。"},
+                {"role": "system", "content": self.prompts["summary"]},
                 {"role": "user", "content": json_text({"old_summary": work.get("summary"), "messages": old[:9500]})},
             ])
             text = response.get("content")
@@ -420,14 +491,16 @@ class Runtime:
     def evidence(arguments, original):
         quote = arguments.evidence.quote.strip()
         if not quote or quote not in original:
-            raise InputError("clarification_required", "这项操作需要一段本轮用户原话作为依据。")
+            raise InputError("clarification_required", "这项操作需要一段本轮用户原话作为依据。",
+                             fields=["evidence.quote"])
         return quote
 
     async def plan(self, args, scope, epoch, cache, *, turn_id=None, quote=None, plan_id=None):
-        command = args.model_dump(exclude_unset=True, exclude={"manage_save_id", "request_id", "evidence"})
-        command.pop("expires", None)
-        command.pop("trigger", None)
         op = args.op or "create"
+        command = args.model_dump(exclude_unset=True, exclude_none=op == "create",
+                                  exclude={"manage_save_id", "request_id", "evidence"})
+        if quote is not None and (op == "create" or "original_text" in command):
+            command["original_text"] = quote
         command["op"] = op
         identifier = plan_id or getattr(args, "plan_id", None)
         if identifier:
@@ -435,21 +508,29 @@ class Runtime:
         original_plan = self.store.get_plan(identifier, scope) if op != "create" else None
         kind = args.kind if op == "create" else original_plan["kind"]
         selected_scope = args.scope if op == "create" else original_plan["scope"]
-        if op == "create" and (not args.title or not args.original_text or not kind or not selected_scope):
-            raise InputError("clarification_required", "请确认计划的内容、种类和适用存档。")
+        if op == "create":
+            command["kind"] = kind
+            missing = [key for key in ("kind", "title", "original_text", "scope") if not command.get(key)]
+            if missing:
+                raise InputError("clarification_required", "请确认计划的内容、种类和适用存档。", fields=missing)
+            if selected_scope == "save" and not scope:
+                raise InputError("clarification_required", "请确认要使用的存档。", fields=["scope"])
+        if op in {"create", "edit"}:
+            incompatible = {"trigger", "expires", "goal_id"} if kind == "goal" else {"constraints"}
+            invalid = sorted(command.keys() & incompatible)
+            if invalid:
+                raise InputError("invalid_input", "该计划种类不接受指定字段。", fields=invalid)
         if command.get("constraints") is not None and quote is not None:
             if not amount_in_quote(command["constraints"]["reserve_gold"], quote):
-                raise InputError("clarification_required", "请直接说出要保留的金额。")
-        trigger = args.trigger
+                raise InputError("clarification_required", "请直接说出要保留的金额。", fields=["constraints.reserve_gold"])
+        trigger = getattr(args, "trigger", None)
         if trigger:
             if quote is not None:
                 check_relative(trigger, quote)
                 if trigger.kind == "money_ge" and not amount_in_quote(trigger.min_gold, quote):
-                    raise InputError("clarification_required", "请直接说出触发提醒的金币金额。")
-            if kind != "reminder":
-                raise InputError("invalid_input", "只有提醒可以设置触发条件。")
+                    raise InputError("clarification_required", "请直接说出触发提醒的金币金额。", fields=["trigger.min_gold"])
             if trigger.kind != "wall_at" and (selected_scope != "save" or not scope):
-                raise InputError("clarification_required", "游戏提醒需要已确认的存档。")
+                raise InputError("clarification_required", "游戏提醒需要已确认的存档。", fields=["scope"])
             clock = None
             if trigger.kind != "wall_at" and self.scope() == scope and scope:
                 needs_clock = hasattr(getattr(trigger, "date_spec", None), "relative_days") or hasattr(
@@ -460,10 +541,10 @@ class Runtime:
             timezone = self.settings().get("timezone", "Asia/Shanghai")
             command["trigger"], command["expires"] = normalize_schedule(trigger, args.expires, timezone, self.now(), clock)
         elif op == "create" and kind == "reminder":
-            raise InputError("clarification_required", "请确认提醒的时间或触发条件。")
-        elif "expires" in args.model_fields_set:
+            raise InputError("clarification_required", "请确认提醒的时间或触发条件。", fields=["trigger"])
+        elif "expires" in command:
             if not original_plan or original_plan["kind"] != "reminder":
-                raise InputError("invalid_input", "只有提醒可以设置截止期。")
+                raise InputError("invalid_input", "只有提醒可以设置截止期。", fields=["expires"])
             current_trigger = original_plan["trigger"]
             clock = None
             if (current_trigger["kind"] != "wall_at" and scope and self.scope() == scope
@@ -480,9 +561,11 @@ class Runtime:
 
     async def tool(self, name, raw, conversation, turn_id, original, scope, epoch, cache):
         try:
-            if name not in TOOLS or not isinstance(raw, str) or len(raw) > 25000:
+            if not isinstance(name, str) or name not in TOOLS or not isinstance(raw, str) or len(raw) > 25000:
                 raise InputError("invalid_input", "该工具或参数不可用。")
             args = TOOLS[name][0].model_validate_json(raw)
+            if isinstance(args, PlansChange):
+                args = args.root
             self._ensure_same_scope(scope, epoch)
             sources = []
             if name == "game_observe":
@@ -509,9 +592,9 @@ class Runtime:
                                                  conversation_id=conversation)
                 sources = [{"kind": "history", "message_ref": item.get("id"), "created_at": item.get("created_at")}
                            for item in data.get("items", [])[:args.limit]]
-            elif name == "plans_change":
+            elif isinstance(args, (CreatePlan, ExistingPlanChange)):
                 quote = self.evidence(args, original)
-                if args.plan_id and args.constraints:
+                if args.op == "edit" and args.constraints:
                     linked = self.store.context(conversation, scope, turn_id=turn_id, epoch=epoch).get("notice_ref")
                     if linked and args.plan_id != linked["plan_id"]:
                         other = self.store.get_plan(args.plan_id, scope)
@@ -533,11 +616,33 @@ class Runtime:
                 data = {"question": args.question}
             self._ensure_same_scope(scope, epoch)
             return {"status": "ok", "data": data, "sources": sources, "error": None}
-        except ValidationError:
-            error = InputError("invalid_input", "请根据工具定义补全或修正参数。")
-        except KNOWN_ERRORS as failure:
-            error = failure
-        return {"status": "error", "data": None, "sources": [], "error": unpack_error(error)}
+        except ValidationError as failure:
+            fields = []
+            for item in failure.errors(include_input=False, include_url=False):
+                loc = item["loc"]
+                extra = item["type"] == "extra_forbidden"
+                if extra:
+                    # The unexpected property name comes directly from model output.
+                    loc = loc[:-1]
+                loc = tuple(part for part in loc if isinstance(part, int) or part in TOOL_FIELDS)
+                if extra:
+                    loc = (*loc, "<extra>")
+                if item["type"] in {"union_tag_invalid", "union_tag_not_found"}:
+                    discriminator = item.get("ctx", {}).get("discriminator")
+                    if discriminator in {"'kind'", "'op'"}:
+                        loc = (*loc, discriminator.strip("'"))
+                field = ".".join(map(str, loc)) or "arguments"
+                if field not in fields:
+                    fields.append(field)
+            error = InputError("invalid_input", "请根据工具定义补全或修正参数。", fields=fields[:12])
+            step = "schema"
+        except StoreError as failure:
+            error, step = failure, "storage"
+        except SourceError as failure:
+            error, step = failure, "source"
+        except InputError as failure:
+            error, step = failure, "validation"
+        return {"status": "error", "data": None, "sources": [], "error": {**unpack_error(error), "step": step}}
 
     @staticmethod
     def expiry(plan: dict, view, now):
@@ -765,7 +870,7 @@ class Runtime:
                 "goal_constraints": plan.get("constraints"),
             }
             messages = self.build_messages(conversation, scope, epoch, candidate=evidence)
-            messages.append({"role": "system", "content": "本次由应用发起主动提示。结合事件和目标，仅生成一句自然的中文建议或询问。"})
+            messages.append({"role": "system", "content": self.prompts["proactive"]})
             response = await self.main.complete(messages)
             text = response.get("content")
             if not isinstance(text, str) or not text.strip() or response.get("tool_calls"):

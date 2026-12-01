@@ -198,7 +198,7 @@ def project_observation(raw: Mapping, fields: Collection[str]) -> tuple[dict, li
 class GameSource:
     def __init__(
         self, log_path: Path | None = None, host: str = "127.0.0.1",
-        port: int = 10783, timeout: float = 5, max_bytes: int = MAX_FRAME_BYTES,
+        port: int = 10783, timeout: float = 5, max_bytes: int = MAX_FRAME_BYTES, *, probe_timeout: float = 0.5,
     ):
         if host != "localhost":
             try:
@@ -211,6 +211,7 @@ class GameSource:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.probe_timeout = probe_timeout
         self.max_bytes = max_bytes
         self._lock = asyncio.Lock()
         self._foreground_waiters = 0
@@ -221,7 +222,7 @@ class GameSource:
     async def reachable(self) -> bool:
         writer = None
         try:
-            async with asyncio.timeout(0.5):
+            async with asyncio.timeout(self.probe_timeout):
                 _, writer = await asyncio.open_connection(self.host, self.port)
                 return True
         except (OSError, TimeoutError):

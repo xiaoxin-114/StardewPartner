@@ -257,8 +257,9 @@ def _page_excerpt(article: dict, section: str | None) -> dict:
 
 
 class WikiSource:
-    def __init__(self, cache_dir: Path, client: httpx.AsyncClient | None = None):
+    def __init__(self, cache_dir: Path, client: httpx.AsyncClient | None = None, *, timeout: float = 10):
         self.cache_dir = Path(cache_dir)
+        self.timeout = timeout
         self._owned_client = client is None
         self._client = client or httpx.AsyncClient(http2=True, headers={"User-Agent": "StardewPartner/0.1 (local Wiki reader)"})
 
@@ -298,10 +299,10 @@ class WikiSource:
     async def _wiki(self, language: str, params: dict) -> tuple[dict, str]:
         url = f"https://{WIKI_HOSTS[language]}{WIKI_API}"
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(self.timeout):
                 async with self._client.stream(
                     "GET", url, params={**params, "format": "json", "formatversion": "2"},
-                    timeout=10, follow_redirects=False,
+                    timeout=self.timeout, follow_redirects=False,
                 ) as response:
                     response.raise_for_status()
                     version = response.http_version

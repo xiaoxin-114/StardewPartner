@@ -8,6 +8,9 @@ build/
 frontend/node_modules/
 frontend/dist/
 .env
+config.local.toml
+*.log
+*.log.[0-9]*
 *.sqlite3*
 data/
 

@@ -28,4 +28,8 @@ call npm run build
 if errorlevel 1 exit /b 1
 popd
 :done
-echo Installed. Set model variables, then start run.cmd.
+if not exist "config.local.toml" (
+  copy /y "config.example.toml" "config.local.toml" >nul
+  if errorlevel 1 exit /b 1
+)
+echo Installed. Edit config.local.toml, then start run.cmd.

@@ -5,13 +5,17 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
 from threading import RLock
+from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+
+log = logging.getLogger(__name__)
 
 TAGS = {
     "money": "金钱",
@@ -56,7 +60,7 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
     scope_key TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL,
     turn_id TEXT REFERENCES conversation_messages(id), notice_id TEXT REFERENCES notices(id),
     reply_to_notice_id TEXT REFERENCES notices(id), epoch TEXT, sources TEXT, error TEXT,
-    retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0, diagnostics TEXT,
     {_SCOPE_CHECK}, UNIQUE(conversation_id, message_seq)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS user_request
@@ -236,12 +240,15 @@ class Store:
         self._connection.execute("PRAGMA journal_mode = WAL")
         self._connection.execute("PRAGMA synchronous = NORMAL")
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version > 2:
+        if version > 3:
             raise StoreError("unavailable", "数据库版本高于当前程序支持的版本。")
         migration = ""
-        if version == 1 and not any(row["name"] == "retry_count" for row in self._connection.execute("PRAGMA table_info(conversation_messages)")):
-            migration = "ALTER TABLE conversation_messages ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;\n"
-        self._connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + migration + "\nPRAGMA user_version = 2;\nCOMMIT;")
+        columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(conversation_messages)")}
+        if columns and "retry_count" not in columns:
+            migration += "ALTER TABLE conversation_messages ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;\n"
+        if columns and "diagnostics" not in columns:
+            migration += "ALTER TABLE conversation_messages ADD COLUMN diagnostics TEXT;\n"
+        self._connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + migration + "\nPRAGMA user_version = 3;\nCOMMIT;")
         self.recover_turns()
 
     def close(self):
@@ -255,11 +262,24 @@ class Store:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
+                connection.commit()
             except BaseException:
                 connection.rollback()
                 raise
-            else:
-                connection.commit()
+
+    @contextmanager
+    def _action_write(self, domain, turn_id):
+        started = monotonic()
+        log.info("turn_id=%s stage=storage domain=%s event=start", turn_id, domain)
+        try:
+            with self._write() as db:
+                yield db
+        except Exception as error:
+            log.warning("turn_id=%s stage=storage domain=%s status=failed code=%s elapsed_ms=%d",
+                        turn_id, domain, getattr(error, "code", type(error).__name__), (monotonic() - started) * 1000)
+            raise
+        log.info("turn_id=%s stage=storage domain=%s status=committed elapsed_ms=%d",
+                 turn_id, domain, (monotonic() - started) * 1000)
 
     @contextmanager
     def _read(self):
@@ -379,22 +399,37 @@ class Store:
 
     def _message(self, row):
         data = dict(row)
+        diagnostics = _load(data.pop("turn_diagnostics")) or {}
+        data.pop("diagnostics")
+        data.update(diagnostics)
+        if data["role"] == "user":
+            data["turn_id"] = data["id"]
+        data["request_id"] = data.pop("source_request_id") or data["request_id"]
+        data["receipts"] = _load(data["receipts"])
         data["sources"] = _load(data["sources"])
         data["error"] = _load(data["error"])
         return data
 
     def messages(self, conversation_id, scope, before_seq=None, limit=20):
         limit = _integer(limit, "每页条数", 1, 100)
-        clause, args = _visible(scope, include_unbound=True)
+        clause, args = _visible(scope, include_unbound=True, alias="m")
         boundary = ""
         if before_seq is not None:
-            boundary = "AND message_seq<?"
+            boundary = "AND m.message_seq<?"
             args.append(self._offset(before_seq))
         with self._read() as db:
             self._require_conversation(db, conversation_id, scope)
             rows = db.execute(
-                f"""SELECT * FROM conversation_messages WHERE conversation_id=? AND {clause} {boundary}
-                    ORDER BY message_seq DESC LIMIT ?""",
+                f"""SELECT m.*, u.request_id AS source_request_id, u.diagnostics AS turn_diagnostics,
+                           (SELECT json_group_array(json(result)) FROM
+                               (SELECT r.result FROM action_receipts r WHERE r.source='chat'
+                                AND r.conversation_id=u.conversation_id AND r.request_id=u.request_id
+                                ORDER BY r.rowid)) AS receipts
+                    FROM conversation_messages m LEFT JOIN conversation_messages u
+                      ON u.id=COALESCE(m.turn_id,m.id) AND u.role='user'
+                      AND (m.role='assistant' OR m.status!='completed')
+                    WHERE m.conversation_id=? AND {clause} {boundary}
+                    ORDER BY m.message_seq DESC LIMIT ?""",
                 (conversation_id, *args, limit + 1),
             ).fetchall()
             items = [self._message(row) for row in reversed(rows[:limit])]
@@ -444,7 +479,8 @@ class Store:
                     if reply_to_notice_id:
                         self._validate_reply_notice(db, reply_to_notice_id, conversation_id, scope, epoch)
                     db.execute(
-                        "UPDATE conversation_messages SET status='pending',error=NULL,epoch=?,retry_count=retry_count+1 WHERE id=?",
+                        """UPDATE conversation_messages SET status='pending',error=NULL,epoch=?,retry_count=retry_count+1,
+                           diagnostics='{"stage":"queued"}' WHERE id=?""",
                         (str(epoch) if epoch is not None else None, prepared["id"]),
                     )
                     return {"turn_id": prepared["id"], "status": "pending", "started": True}
@@ -458,8 +494,8 @@ class Store:
             db.execute(
                 """INSERT INTO conversation_messages(
                     id,conversation_id,request_id,message_seq,role,text,scope,save_profile_id,scope_key,
-                    created_at,status,reply_to_notice_id,epoch
-                   ) VALUES(?,?,?,?,'user',?,?,?,?,?,'pending',?,?)""",
+                    created_at,status,reply_to_notice_id,epoch,diagnostics
+                   ) VALUES(?,?,?,?,'user',?,?,?,?,?,'pending',?,?,'{"stage":"queued"}')""",
                 (turn_id, conversation_id, request_id, seq, text, material_scope, material_save, scope_key,
                  _now(), reply_to_notice_id, str(epoch) if epoch is not None else None),
             )
@@ -488,7 +524,16 @@ class Store:
                 "sources": _load(response["sources"]) if response else None, "error": _load(row["error"]),
                 "receipts": [_load(receipt["result"]) for receipt in receipts],
                 "reply_to_notice_id": row["reply_to_notice_id"], "epoch": row["epoch"],
+                **(_load(row["diagnostics"]) or {}),
             }
+
+    def set_turn_diagnostics(self, turn_id, diagnostics):
+        with self._write() as db:
+            db.execute(
+                """UPDATE conversation_messages SET diagnostics=?
+                   WHERE id=? AND role='user' AND status IN ('pending','running')""",
+                (_json(diagnostics), turn_id),
+            )
 
     def finish_turn(self, turn_id, status, reply=None, sources=None, error=None):
         if status not in {"running", "completed", "failed", "superseded"}:
@@ -738,7 +783,13 @@ class Store:
             (turn["conversation_id"], turn["request_id"]),
         ):
             prior = _load(row["request_body"])
-            if prior["domain"] != "plan" or prior["scope"] != scope or intent(prior["command"]) != intent(fields):
+            if prior["domain"] != "plan" or prior["scope"] != scope:
+                continue
+            prior_intent = intent(prior["command"])
+            # Older chat clients supplied original_text separately from the verified quote.
+            if fields.get("original_text") and _load(row["result"]).get("evidence_quote") == fields["original_text"]:
+                prior_intent["original_text"] = fields["original_text"]
+            if prior_intent != intent(fields):
                 continue
             old_title = prior["command"].get("title") or ""
             new_title = fields.get("title") or ""
@@ -910,7 +961,7 @@ class Store:
             "trigger", "expires", "goal_id", "evidence",
         }:
             raise StoreError("invalid_input", "创建计划时包含无法识别的字段。")
-        with self._write() as db:
+        with self._action_write("plan", turn_id) as db:
             action, previous = self._action(db, command, scope, turn_id, request_id, "plan")
             if previous is not None:
                 return previous
@@ -942,7 +993,7 @@ class Store:
             raise StoreError("invalid_input", "偏好操作无效。")
         preference_id = command.get("preference_id") or command.get("id")
         clause, args = _visible(scope)
-        with self._write() as db:
+        with self._action_write("preference", turn_id) as db:
             action, previous = self._action(db, command, scope, turn_id, request_id, "preference")
             if previous is not None:
                 return previous

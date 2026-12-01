@@ -98,6 +98,10 @@ svg { flex: 0 0 auto; vertical-align: middle; }
 .inline-reply { display: flex; align-items: center; gap: 3px; margin-top: 8px; padding: 0; color: #685832; background: transparent; border: none; font-size: 11px; }
 .inline-reply:hover { text-decoration: underline; }
 .waiting { display: flex; gap: 7px; align-items: center; color: var(--muted); }
+.turn-entry { display: grid; gap: 8px; }
+.turn-id { display: block; margin-top: 5px; font-size: 10px; color: var(--muted); overflow-wrap: anywhere; user-select: all; }
+.tool-issue { margin: 6px 0 0; color: #814337; font-size: 12px; overflow-wrap: anywhere; }
+.issue-code { display: block; color: var(--muted); }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .older-row { display: flex; justify-content: center; margin-bottom: 16px; }

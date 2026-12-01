@@ -80,8 +80,27 @@ export interface Conversation {
 
 export type Detail = Record<string, unknown>
 
-export interface Message {
+export interface ToolIssue {
+  tool: string
+  round?: number | null
+  step?: string
+  code: string
+  message: string
+  fields?: string[]
+}
+
+export interface TurnDetails {
+  stage?: string | null
+  round?: number | null
+  tool?: string | null
+  tool_errors?: ToolIssue[] | null
+  receipts?: Detail[] | null
+  error?: { code?: string; message?: string; retryable?: boolean } | null
+}
+
+export interface Message extends TurnDetails {
   id: string
+  turn_id?: string | null
   message_seq?: number
   role: 'assistant' | 'user'
   text: string
@@ -93,18 +112,15 @@ export interface Message {
   status?: string
   created_at?: string
   sources?: Detail[]
-  receipts?: Detail[]
 }
 
 export type TurnStatus = 'pending' | 'running' | 'completed' | 'failed' | 'superseded'
 
-export interface Turn {
+export interface Turn extends TurnDetails {
   turn_id?: string
   status: TurnStatus
   reply?: string | { text?: string; content?: string } | null
   sources?: Detail[] | null
-  receipts?: Detail[] | null
-  error?: unknown
 }
 
 export interface Notice {

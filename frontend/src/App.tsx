@@ -6,7 +6,7 @@ import {
   Coins, Flag, LoaderCircle, MessageCircle, Plus, Power, RotateCcw, Send, Settings2, Sparkles, Sprout, X,
 } from 'lucide-react'
 import { api, displayDate, displayValue, errorMessage } from './api'
-import type { AssistantState, Detail, Notice, PageResult, Setting } from './api'
+import type { AssistantState, Detail, Notice, PageResult, Setting, TurnDetails } from './api'
 import { useChat, useNotices } from './chat'
 import type { TurnRequest } from './chat'
 import { Plans } from './Plans'
@@ -26,6 +26,36 @@ const prompts = [
   { icon: Bell, title: '设个提醒', text: '余额达到 2,000 金时提醒我一次。' },
 ] as const
 
+const stages: Record<string, string> = {
+  queued: '等待处理', context: '准备对话上下文', model: '等待模型响应', tool: '执行工具', save_reply: '保存回答',
+}
+const toolNames: Record<string, string> = {
+  plans_create_goal: '保存目标', plans_create_reminder: '保存提醒', plans_edit: '修改计划', plans_change_state: '更新计划状态',
+  plans_change: '保存目标或提醒', preferences_change: '保存偏好', companion_control: '调整陪玩状态',
+  game_observe: '读取游戏状态', wiki_search: '搜索 Wiki', wiki_read_page: '读取 Wiki',
+  plans_search: '查找计划', plans_get: '读取计划', history_search: '搜索聊天记录',
+}
+const toolSteps: Record<string, string> = {
+  schema: '参数格式', validation: '业务校验', storage: '本地存储', source: '读取数据源',
+}
+
+function stageLabel(details?: TurnDetails | null) {
+  if (!details?.stage) return ''
+  const stage = details.stage === 'tool' && details.tool ? toolNames[details.tool] || details.tool : stages[details.stage] || details.stage
+  return details.round ? `${stage}（第 ${details.round} 轮）` : stage
+}
+
+function TurnDiagnostics({ id, details }: { id?: string | null; details: TurnDetails }) {
+  return <>
+    {details.tool_errors?.map((issue, index) => <p className="tool-issue" key={index}>
+      {issue.round ? `第 ${issue.round} 轮 · ` : ''}{toolNames[issue.tool] || issue.tool}失败 · {issue.message}
+      {issue.fields?.length ? `（字段 ${issue.fields.join('、')}）` : ''}
+      <small className="issue-code">{[issue.step && (toolSteps[issue.step] || issue.step), issue.code].filter(Boolean).join(' · ')}</small>
+    </p>)}
+    {id && <small className="turn-id">轮次 {id}</small>}
+  </>
+}
+
 function safeLink(url: unknown) {
   return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : undefined
 }
@@ -44,8 +74,8 @@ function Evidence({ sources, receipts }: { sources?: Detail[] | null; receipts?:
         : <span className="evidence-pill" key={`${label}-${index}`}><BookOpen size={13} />{label}</span> : null
     })}
     {receipts?.map((receipt, index) => {
-      const label = displayValue(receipt?.title ?? receipt?.label ?? receipt?.message)
-      return <span className="evidence-pill receipt" key={`${label}-${index}`}><CircleCheck size={13} />{label || '已保存变更'}</span>
+      const label = displayValue(receipt?.title ?? receipt?.key ?? receipt?.label ?? receipt?.message)
+      return <span className="evidence-pill receipt" key={`${label}-${index}`}><CircleCheck size={13} />{label ? `已保存 · ${label}` : '已保存变更'}</span>
     })}
   </div>
 }
@@ -118,6 +148,14 @@ function Chat({ chat, state, notices, acknowledge, visible }: {
   const showOptimistic = pending && !chat.messages.some((message) => message.id === pending.turn_id || message.request_id === pending.request.request_id)
   const empty = !chat.messages.length && !showNotices.length && !pending && !failure
 
+  function failedTurn(message: string, details: TurnDetails, id?: string, retry?: () => void) {
+    return <div className="turn-failure" role="alert">
+      <div><p>{details.receipts?.length ? '变更已保存，回答未完成。' : ''}{stageLabel(details) ? `${stageLabel(details)} · ` : ''}{message}</p>
+        <Evidence receipts={details.receipts} /><TurnDiagnostics id={id} details={details} /></div>
+      {retry && <button className="secondary" disabled={Boolean(chat.pending)} type="button" onClick={retry}><RotateCcw size={15} />{id ? '重试这一轮' : '重新提交'}</button>}
+    </div>
+  }
+
   function bottom(behavior: ScrollBehavior = 'auto') {
     if (!scroll.current) return
     scroll.current.scrollTo({ top: scroll.current.scrollHeight, behavior })
@@ -167,7 +205,9 @@ function Chat({ chat, state, notices, acknowledge, visible }: {
     forceUnlink.current = false
     latest.current = null
     forceScroll.current = true
-    const request: TurnRequest = { conversation_id: conversationId, request_id: crypto.randomUUID(), text, ...(replyId ? { reply_to_notice_id: replyId } : {}) }
+    const previous = failure && !failure.turn ? failure.request : null
+    const request: TurnRequest = previous?.text === text && previous.reply_to_notice_id === replyId ? previous
+      : { conversation_id: conversationId, request_id: crypto.randomUUID(), text, ...(replyId ? { reply_to_notice_id: replyId } : {}) }
     if (await chat.send(request)) {
       setDraft('')
       setReplyTarget(null)
@@ -203,12 +243,21 @@ function Chat({ chat, state, notices, acknowledge, visible }: {
       </div>}
       {!empty && <div className="message-stack" role="log" aria-live="polite">
         {chat.messages.map((message) => message.role === 'user'
-          ? <div className="message-row user-row" key={message.id}><div className="bubble"><p>{message.text}</p></div></div>
+          ? <div className="turn-entry" key={message.id}>
+            <div className="message-row user-row"><div className="bubble"><p>{message.text}</p></div></div>
+            {(message.status === 'failed' || message.status === 'superseded') && failure?.request.request_id !== message.request_id && pending?.turn_id !== message.id &&
+              failedTurn(errorMessage(message.error, '这次回答没有完成。'), message, message.id,
+                message.request_id && message.status === 'failed' && message.error?.retryable !== false ? () => {
+                  void chat.send({ conversation_id: chat.conversation!, request_id: message.request_id!, text: message.text,
+                    ...(message.reply_to_notice_id ? { reply_to_notice_id: message.reply_to_notice_id } : {}) }, true)
+                } : undefined)}
+          </div>
           : <div className={`message-row assistant-row ${message.notice_id ? 'proactive' : ''}`} key={message.id}>
             <span className="message-icon"><Sprout size={17} /></span><div className="bubble">
               {message.notice_id && <span className="message-caption">陪玩提示</span>}
               <AssistantText text={message.text} />
               <Evidence sources={message.sources} receipts={message.receipts} />
+              <TurnDiagnostics id={message.turn_id} details={message} />
               {message.notice_id && <button type="button" className="inline-reply" onClick={() => {
                 setReplyTarget({ id: message.notice_id!, attempt_version: 0, change_seq: 0, kind: 'proactive', state: 'delivered', text: message.text })
                 input.current?.focus()
@@ -217,11 +266,15 @@ function Chat({ chat, state, notices, acknowledge, visible }: {
           </div>)}
         {showNotices.map((notice) => <VisibleNotice key={`${notice.id}-${notice.attempt_version}`} notice={notice} acknowledge={acknowledge} onSeen={onSeen} />)}
         {showOptimistic && <div className="message-row user-row"><div className="bubble"><p>{pending.request.text}</p></div></div>}
-        {pending && <div className="message-row assistant-row"><span className="message-icon"><Sprout size={17} /></span><div className="bubble waiting"><LoaderCircle size={17} className="spin" /> 正在准备回复…</div></div>}
-        {failure && <div className="turn-failure" role="alert"><p>{failure.message}</p><Evidence receipts={failure.receipts} /><button className="secondary" type="button" onClick={async () => {
+        {pending && <div className="message-row assistant-row"><span className="message-icon"><Sprout size={17} /></span><div className="bubble">
+          <div className="waiting"><LoaderCircle size={17} className="spin" />{chat.pollError ? '轮次查询中断，正在重新连接…' : stageLabel(chat.progress) || (pending.turn_id ? '等待处理…' : '正在提交…')}</div>
+          {chat.pollError && <><p>{chat.pollError}</p><button type="button" className="text-button" onClick={chat.resumePolling}>立即查询进度</button></>}
+          <Evidence receipts={chat.progress?.receipts} /><TurnDiagnostics id={pending.turn_id} details={chat.progress ?? {}} />
+        </div></div>}
+        {failure && failedTurn(failure.message, failure.turn ?? {}, failure.turn?.turn_id, failure.turn?.status === 'superseded' || failure.turn?.error?.retryable === false ? undefined : async () => {
           setSendError('')
-          if (await chat.send(failure.request, true)) setDraft((value) => value.trim() === failure.request.text ? '' : value)
-        }}><RotateCcw size={15} /> 重试这一轮</button></div>}
+          if (await chat.send(failure.request, Boolean(failure.turn))) setDraft((value) => value.trim() === failure.request.text ? '' : value)
+        })}
       </div>}
     </div>
     {showBottom && <button className="scroll-bottom" type="button" aria-label="跳到最新消息" onClick={() => bottom('smooth')}><ArrowDown size={17} /> 最新消息</button>}

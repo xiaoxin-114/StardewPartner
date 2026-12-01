@@ -5,13 +5,15 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 
 class InputError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, fields: list[str] | None = None):
         super().__init__(message)
         self.code, self.message = code, message
+        self.fields = fields or []
 
 
 class Input(BaseModel):
@@ -108,10 +110,75 @@ class PlanFields(Input):
     expected_version: Version | None = None
 
 
-class PlansChange(PlanFields):
-    op: Literal["create", "edit", "pause", "resume", "complete", "cancel"]
-    plan_id: Label | None = None
-    evidence: Evidence
+class PlanEvidence(Evidence):
+    quote: Annotated[str, Field(min_length=1, max_length=2000, description="本轮用户消息中的连续原话。")]
+
+
+class CreatePlan(Input):
+    op: SkipJsonSchema[Literal["create"]] = "create"
+    scope: Literal["global", "save"]
+    title: Label
+    tag_codes: Annotated[list[Tag], Field(max_length=11)] | None = None
+    evidence: PlanEvidence
+    # Older tool clients could supply this; the server always uses the verified quote.
+    original_text: SkipJsonSchema[Text | None] = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def omit_unused_create_fields(cls, value):
+        if isinstance(value, dict):
+            # Some providers populate all optional tool keys with null.
+            known = PlanFields.model_fields.keys() | {"plan_id"}
+            return {k: v for k, v in value.items() if v is not None or k not in known}
+        return value
+
+
+class CreateGoal(CreatePlan):
+    kind: SkipJsonSchema[Literal["goal"]] = "goal"
+    constraints: Constraints | None = None
+
+
+class CreateReminder(CreatePlan):
+    kind: SkipJsonSchema[Literal["reminder"]] = "reminder"
+    trigger: Trigger
+    expires: Expiry | None = None
+    goal_id: Label | None = None
+
+
+class ExistingPlanChange(Input):
+    plan_id: Label
+    expected_version: Version
+    evidence: PlanEvidence
+
+
+class ChangePlanState(ExistingPlanChange):
+    op: Literal["pause", "resume", "complete", "cancel"]
+
+
+class EditPlan(ExistingPlanChange):
+    model_config = ConfigDict(json_schema_extra={"minProperties": 4})
+    op: SkipJsonSchema[Literal["edit"]] = "edit"
+    title: Label = Field(default=None)
+    original_text: Text = Field(default=None)
+    tag_codes: Annotated[list[Tag], Field(max_length=11)] | None = None
+    constraints: Constraints | None = None
+    trigger: Trigger = Field(default=None)
+    expires: Expiry | None = None
+    goal_id: Label | None = None
+
+    @model_validator(mode="after")
+    def require_edit(self):
+        if not self.model_fields_set - {"op", "plan_id", "expected_version", "evidence"}:
+            raise ValueError("至少提供一个要修改的字段。")
+        return self
+
+
+type PlanCreation = Annotated[CreateGoal | CreateReminder, Field(discriminator="kind")]
+PlanAction = Annotated[PlanCreation | EditPlan | ChangePlanState, Field(discriminator="op")]
+
+
+class PlansChange(RootModel[PlanAction]):
+    """Parse the earlier combined tool for in-flight and older clients."""
 
 
 class UIPlanChange(PlanFields):
@@ -192,19 +259,43 @@ TOOLS = {
     "plans_search": (PlansSearch, "按词、标签及状态查保存的目标和提醒。money=金钱,crops=作物,livestock=畜牧,processing=加工,construction=建造,fishing=钓鱼,mining=采矿,foraging=采集,social=社交,collection=收集与捐赠,other=其他。"),
     "plans_get": (PlansGet, "查看一个已找到计划的原话、确认的约束、状态和版本。"),
     "history_search": (HistorySearch, "按词、时间或消息引用回查用户有权读取的历史原话。"),
-    "plans_change": (PlansChange, "根据明确用户原话创建、改写、暂停、完成或取消目标，或管理一次性提醒。游戏提醒绑定已确认存档。"),
+    "plans_create_goal": (CreateGoal, "按用户明确原话创建一条目标；只有原话说出预算才填写约束。"),
+    "plans_create_reminder": (CreateReminder, "按用户明确原话创建一次性提醒。游戏触发条件绑定已确认的存档。"),
+    "plans_edit": (EditPlan, "按用户明确原话修改现有目标或提醒。提供当前版本和要修改的字段。"),
+    "plans_change_state": (ChangePlanState, "按用户明确原话暂停、恢复、完成或取消计划。只有目标支持完成。"),
+    "plans_change": (PlansChange, "兼容旧版计划变更调用。"),
     "preferences_change": (PreferencesChange, "保存、修改或撤销明确的长期对话偏好，应用设置由界面管理。"),
     "companion_control": (CompanionTool, "按用户明确要求暂时安静或解除临时静音。"),
     "turn_clarify": (Clarify, "记录需要用户澄清的对象、归属或时间，并提一个简短问题。"),
 }
 
 
+def _trim_schema_annotations(node):
+    # Keep the validation keywords and property names; save chat history budget
+    # by dropping generated labels, null defaults, and redundant union metadata.
+    if isinstance(node, dict):
+        if isinstance(node.get("title"), str):
+            del node["title"]
+        if node.get("default") is None:
+            node.pop("default", None)
+        if "oneOf" in node:
+            node.pop("discriminator", None)
+        for child in node.values():
+            _trim_schema_annotations(child)
+    elif isinstance(node, list):
+        for child in node:
+            _trim_schema_annotations(child)
+
+
 def tool_definitions() -> list[dict]:
-    return [
-        {"type": "function", "function": {"name": name, "description": description,
-                                         "parameters": model.model_json_schema()}}
-        for name, (model, description) in TOOLS.items()
-    ]
+    tools = []
+    for name, (model, description) in TOOLS.items():
+        if name == "plans_change":
+            continue
+        schema = model.model_json_schema()
+        _trim_schema_annotations(schema)
+        tools.append({"type": "function", "function": {"name": name, "description": description, "parameters": schema}})
+    return tools
 
 
 def utc_now() -> datetime:

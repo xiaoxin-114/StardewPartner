@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -14,9 +15,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
+from .config import CONFIG_PATH, Settings, load_config
+from .diagnostics import application_logs
+from .prompts_loader import load_prompts
 from .domain import CompanionChange, Input, InputError, Label, Text, UIPlanChange, Version
 from .runtime import KNOWN_ERRORS, Runtime, unpack_error
-from .sources import GameSource, ModelClient, ModelConfig, WikiSource
+from .sources import GameSource, ModelClient, WikiSource
 from .store import Store
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -45,46 +49,56 @@ class AckRequest(Input):
     conversation_id: Label | None = None
 
 
-def data_directory() -> Path:
-    configured = os.getenv("STARDEW_PARTNER_DATA_DIR")
+def data_directory(config: Settings | None = None) -> Path:
+    configured = (config or load_config()).server.data_dir
     if configured:
         return Path(configured).expanduser()
     local = os.getenv("LOCALAPPDATA")
     return Path(local) / "StardewPartner" if local else Path.home() / "Library" / "Application Support" / "StardewPartner"
 
 
-def build_runtime(directory: Path) -> Runtime:
+def build_runtime(directory: Path, config: Settings | None = None) -> Runtime:
+    config = config or load_config()
     directory.mkdir(parents=True, exist_ok=True)
-    if location := os.getenv("STARDEW_PARTNER_SMAPI_LOG"):
-        game = GameSource(log_path=Path(location).expanduser(), port=int(os.getenv("STARDEW_PARTNER_STARDOJO_PORT", "10783")))
-    else:
-        game = GameSource(port=int(os.getenv("STARDEW_PARTNER_STARDOJO_PORT", "10783")))
-    judge_config = ModelConfig.judge_from_env()
+    prompts = load_prompts()
+    game = GameSource(log_path=Path(config.game.smapi_log).expanduser() if config.game.smapi_log else None,
+                      port=config.game.port, timeout=config.game.timeout, probe_timeout=config.game.probe_timeout)
+    judge = config.judge.client_config()
     return Runtime(
         Store(directory / "stardew-partner.sqlite3"),
         game,
-        WikiSource(directory / "wiki-cache"),
-        ModelClient(ModelConfig.main_from_env()),
-        ModelClient(judge_config) if judge_config else None,
+        WikiSource(directory / "wiki-cache", timeout=config.wiki.timeout),
+        ModelClient(config.main.client_config(), judge_prompt=prompts["judge"]),
+        ModelClient(judge, judge_prompt=prompts["judge"]) if judge.configured else None,
+        prompts=prompts, poll_seconds=config.game.poll_seconds,
     )
 
 
-def create_app(runtime: Runtime | None = None, *, data_dir: Path | None = None, background: bool = True) -> FastAPI:
+def create_app(runtime: Runtime | None = None, *, data_dir: Path | None = None,
+               background: bool = True, config: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application):
-        service = runtime if runtime else build_runtime(data_dir or data_directory())
-        application.state.runtime = service
-        recover = getattr(service.store, "recover_turns", None)
-        if recover:
-            recover()
-        if background:
-            service.spawn(service.observer_loop())
-        try:
-            yield
-        finally:
-            await service.shutdown()
+        with ExitStack() as stack:
+            service = runtime
+            if service is None:
+                settings = config or load_config()
+                directory = data_dir or data_directory(settings)
+                log_dir = Path(settings.logging.directory).expanduser() if settings.logging.directory else directory / "logs"
+                log_path = stack.enter_context(application_logs(settings.logging, log_dir))
+                logging.getLogger(__name__).info("config=%s loaded=%s log=%s", CONFIG_PATH, CONFIG_PATH.is_file(), log_path.resolve())
+                service = build_runtime(directory, settings)
+            application.state.runtime = service
+            try:
+                recover = getattr(service.store, "recover_turns", None)
+                if recover:
+                    recover()
+                if background:
+                    service.spawn(service.observer_loop())
+                yield
+            finally:
+                await service.shutdown()
 
-    app = FastAPI(title="星露谷陪玩助手", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="星露谷陪玩助手", version="0.1.1", lifespan=lifespan)
 
     @app.middleware("http")
     async def local_writes(request: Request, call_next):
@@ -266,8 +280,8 @@ app = create_app()
 
 
 def main():
-    uvicorn.run("stardew_partner.web:app", host="127.0.0.1",
-                port=int(os.getenv("STARDEW_PARTNER_PORT", "8765")), workers=1)
+    config = load_config()
+    uvicorn.run(create_app(config=config), host="127.0.0.1", port=config.server.port, workers=1)
 
 
 if __name__ == "__main__":
