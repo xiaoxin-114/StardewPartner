@@ -211,6 +211,10 @@ class WikiRead(Input):
     section: Label | None = None
 
 
+class WikiLookup(Input):
+    query: Annotated[str, Field(min_length=1, max_length=850)]
+
+
 class PlansSearch(Input):
     kind: Literal["goal", "reminder", "all"] = "all"
     states: Annotated[list[Literal["active", "pending", "paused", "completed", "cancelled", "delivered", "expired"]], Field(max_length=7)] | None = None
@@ -254,8 +258,9 @@ class Clarify(Input):
 
 TOOLS = {
     "game_observe": (Observe, "只读当前游戏实时状态，按需取余额、背包、游戏日期、位置、菜单或作物。"),
+    "wiki_lookup": (WikiLookup, "通过模型原生联网查证原版游戏资料。query 填需要核实的问题，或用户给出的官方页面链接。"),
     "wiki_search": (WikiSearch, "搜索星露谷官方 Wiki，结果用于定位需阅读的页面。"),
-    "wiki_read_page": (WikiRead, "读取官方 Wiki 页面正文、表格、来源和条件，可用搜索结果或官方规范网址。"),
+    "wiki_read_page": (WikiRead, "读取官方 Wiki 正文和表格。page_ref 必须是搜索返回的 page_ref，或完整官方 HTTPS 页面地址。"),
     "plans_search": (PlansSearch, "按词、标签及状态查保存的目标和提醒。money=金钱,crops=作物,livestock=畜牧,processing=加工,construction=建造,fishing=钓鱼,mining=采矿,foraging=采集,social=社交,collection=收集与捐赠,other=其他。"),
     "plans_get": (PlansGet, "查看一个已找到计划的原话、确认的约束、状态和版本。"),
     "history_search": (HistorySearch, "按词、时间或消息引用回查用户有权读取的历史原话。"),

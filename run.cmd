@@ -6,4 +6,4 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 set "PYTHONUTF8=1"
-".venv\Scripts\python.exe" -m stardew_partner.web
+".venv\Scripts\python.exe" scripts\run_dsh_companion.py %*

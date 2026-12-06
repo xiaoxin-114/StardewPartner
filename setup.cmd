@@ -15,19 +15,11 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" -m pip install -c requirements.lock .
 if errorlevel 1 exit /b 1
-if exist "frontend\dist\index.html" goto done
-where npm.cmd >nul 2>nul
+where npx.cmd >nul 2>nul
 if errorlevel 1 (
-  echo Install Node.js to build the UI, or use a release with frontend\dist included.
+  echo Node.js 22+ is required for DeepSeek Harness ^(dsh^). Install Node.js and reopen the terminal.
   exit /b 1
 )
-pushd frontend
-call npm ci
-if errorlevel 1 exit /b 1
-call npm run build
-if errorlevel 1 exit /b 1
-popd
-:done
 if not exist "config.local.toml" (
   copy /y "config.example.toml" "config.local.toml" >nul
   if errorlevel 1 exit /b 1

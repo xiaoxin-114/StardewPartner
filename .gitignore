@@ -11,6 +11,7 @@ frontend/dist/
 config.local.toml
 *.log
 *.log.[0-9]*
+model-io.jsonl*
 *.sqlite3*
 data/
 

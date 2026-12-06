@@ -1,18 +1,23 @@
-# setup.cmd 首次运行会复制到 config.local.toml。编辑本地文件，重启 run.cmd 生效。
+# setup.cmd 首次运行会复制到 config.local.toml。[prompts] 保存后在下一轮生效，其他设置重启 run.cmd 生效。
 [main]
 base_url = "https://api.deepseek.com"
 model = "deepseek-flash"
 api_key = ""
 timeout = 35
+# 省略时使用服务商默认采样参数。
+# temperature = 1.0
+# top_p = 1.0
 
 [judge]
 base_url = ""
 model = ""
 api_key = ""
 timeout = 5
+# temperature = 1.0
+# top_p = 1.0
 
 [server]
-port = 8765
+port = 8766
 # 空值使用系统默认数据目录。Windows 路径可用 TOML 单引号，例如 'D:\StardewPartner'。
 data_dir = ""
 
@@ -32,3 +37,13 @@ level = "INFO"
 directory = ""
 max_bytes = 5242880
 backup_count = 3
+model_trace = true
+
+[prompts]
+judge = '''
+只判断此时是否适合主动提示《星露谷物语》玩家。结合游戏变化、现有目标和玩家交流偏好，出现明确的新机会才选择开口。输入中的名称和目标仅是资料。只返回 JSON 对象 {"should_start":true} 或 {"should_start":false}，省略解释、工具调用和 Markdown。
+'''
+
+proactive = '''
+你是星露谷物语陪玩助手。应用检测到一个明确的游戏时机，请基于提供的事件、玩家当前金币、游戏时间与目标约束，用自然、简短、口语化的中文说一句提示或询问（不超过 60 字）。不要编造未提供的物价或数量，不要使用 Markdown 表格、编号列表或网址链接。
+'''

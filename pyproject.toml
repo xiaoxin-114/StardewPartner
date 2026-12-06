@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stardew-partner"
-version = "0.1.1"
+version = "0.2.0"
 description = "本机星露谷陪玩助手"
 requires-python = ">=3.14,<3.15"
 dependencies = [
@@ -19,13 +19,13 @@ dependencies = [
 dev = ["pytest>=8.4,<10"]
 
 [project.scripts]
-stardew-partner = "stardew_partner.web:main"
+stardew-partner = "stardew_partner.companion_service:main"
 
 [tool.setuptools.packages.find]
 include = ["stardew_partner*"]
 
 [tool.setuptools.package-data]
-stardew_partner = ["*.sql", "prompts/*.txt"]
+stardew_partner = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

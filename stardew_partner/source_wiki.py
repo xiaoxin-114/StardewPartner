@@ -39,7 +39,8 @@ def _title_url(language: str, title: str) -> str:
 def _page_parts(page_ref: str) -> tuple[str, str, str | None]:
     try:
         url = urlsplit(page_ref.strip())
-        language = next((language for language, host in WIKI_HOSTS.items() if host == url.hostname), None)
+        hostname = "stardewvalleywiki.com" if url.hostname == "www.stardewvalleywiki.com" else url.hostname
+        language = next((language for language, host in WIKI_HOSTS.items() if host == hostname), None)
         if (
             url.scheme != "https" or language is None or url.port is not None
             or url.username is not None or url.password is not None
@@ -55,6 +56,26 @@ def _page_parts(page_ref: str) -> tuple[str, str, str | None]:
         return language, title, unquote(url.fragment) or None
     except (AttributeError, ValueError, StopIteration):
         raise SourceError("invalid_input", "请提供官方《星露谷物语》Wiki 的页面引用") from None
+
+
+def native_wiki_sources(annotations: list) -> list[dict]:
+    sources = {}
+    for annotation in annotations:
+        if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
+            continue
+        citation = annotation.get("url_citation")
+        url = citation.get("url") if isinstance(citation, dict) else None
+        try:
+            if not isinstance(url, str):
+                raise ValueError
+            url = url.strip()
+            language, title, _ = _page_parts(url)
+        except (ValueError, SourceError):
+            raise SourceError("unverified_source", "联网回答含未经确认的官方 Wiki 引用。") from None
+        sources[url] = {"kind": "wiki", "url": url, "title": title, "language": language}
+    if not sources:
+        raise SourceError("unverified_source", "联网查询没有返回可核验的官方 Wiki 来源。")
+    return list(sources.values())
 
 
 @dataclass

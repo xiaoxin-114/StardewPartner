@@ -4,6 +4,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .config import LogSettings
+from .model_trace import logger as model_logger
 
 
 class PollAccessFilter(logging.Filter):
@@ -13,10 +14,25 @@ class PollAccessFilter(logging.Filter):
         if isinstance(args, tuple) and len(args) == 5:
             _, method, target, _, status = args
             path = str(target).partition("?")[0]
-            poll = path in {"/api/state", "/api/events"} or path.startswith("/api/turns/")
-            if method == "GET" and poll and isinstance(status, int) and 200 <= status < 300:
+            poll = path in {"/health", "/bridge/events", "/bridge/status"}
+            if method in {"GET", "POST"} and poll and isinstance(status, int) and 200 <= status < 300:
                 return False
         return True
+
+
+@contextmanager
+def model_io_log(settings: LogSettings, directory: Path):
+    path = directory / "model-io.jsonl"
+    handler = RotatingFileHandler(path, maxBytes=settings.max_bytes, backupCount=settings.backup_count, encoding="utf-8")
+    previous_level = model_logger.level
+    model_logger.setLevel(logging.INFO)
+    model_logger.addHandler(handler)
+    try:
+        yield path
+    finally:
+        model_logger.removeHandler(handler)
+        handler.close()
+        model_logger.setLevel(previous_level)
 
 
 @contextmanager

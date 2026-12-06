@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import os
+from time import monotonic
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
+from .model_trace import trace_model
 from .prompts_loader import load_prompt
 
 
@@ -37,6 +40,8 @@ class ModelConfig:
     api_key: str = field(repr=False)
     model: str
     timeout: float = 35
+    temperature: float | None = None
+    top_p: float | None = None
 
     @classmethod
     def main_from_env(cls) -> ModelConfig:
@@ -88,7 +93,8 @@ def strict_decision(content: object) -> bool:
 
 
 class ModelClient:
-    def __init__(self, config: ModelConfig, client: httpx.AsyncClient | None = None, *, judge_prompt: str | None = None):
+    def __init__(self, config: ModelConfig, client: httpx.AsyncClient | None = None, *,
+                 judge_prompt: str | Callable[[], str] | None = None):
         self.judge_prompt = judge_prompt if judge_prompt is not None else load_prompt("judge")
         self.config = config
         self._owned_client = client is None
@@ -98,8 +104,20 @@ class ModelClient:
         if self._owned_client:
             await self._client.aclose()
 
+    @property
+    def native_wiki(self) -> bool:
+        return self.config.target == (DEFAULT_MODEL_URL, DEFAULT_MAIN_MODEL)
+
+    async def lookup_wiki(self, prompt: str, query: str) -> dict:
+        if not self.native_wiki:
+            raise SourceError("unavailable", "当前模型连接未接入原生联网。")
+        return await self.complete([
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": query},
+        ], native_wiki=True)
+
     async def complete(
-        self, messages: Sequence[dict], tools: Sequence[dict] | None = None
+        self, messages: Sequence[dict], tools: Sequence[dict] | None = None, *, native_wiki: bool = False
     ) -> dict:
         if not self.config.configured:
             raise SourceError("unavailable", "模型地址、模型名或密钥未配置")
@@ -116,22 +134,40 @@ class ModelClient:
 
         base, model = self.config.target
         body: dict = {"model": model, "messages": list(messages)}
-        if tools:
+        if native_wiki:
+            body["tools"] = [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]
+            body["thinking"] = {"type": "enabled"}
+        elif tools:
             body["tools"] = list(tools)
-        if base == DEFAULT_MODEL_URL and model == DEFAULT_MAIN_MODEL:
+        if not native_wiki and self.native_wiki:
             body["thinking"] = {"type": "disabled"}
+        if self.config.temperature is not None:
+            body["temperature"] = self.config.temperature
+        if self.config.top_p is not None:
+            body["top_p"] = self.config.top_p
+
+        call_id = str(uuid4())
+        endpoint = f"{base}/chat/completions"
+        secret = self.config.api_key
+        trace_model("request", call_id, secret, endpoint=endpoint, timeout_seconds=self.config.timeout, body=body)
+        started = monotonic()
         try:
-            async with asyncio.timeout(self.config.timeout):
-                response = await self._client.post(
-                    f"{base}/chat/completions",
-                    json=body,
-                    headers={"Authorization": f"Bearer {self.config.api_key}"},
-                    follow_redirects=False,
-                    timeout=self.config.timeout,
-                )
-                response.raise_for_status()
-        except httpx.HTTPStatusError as error:
-            status = error.response.status_code
+            response = await self._send(endpoint, body)
+        except SourceError as error:
+            trace_model("error", call_id, secret, code=error.code, cause=error.cause, http_status=error.http_status,
+                        elapsed_ms=round((monotonic() - started) * 1000))
+            raise
+        except asyncio.CancelledError:
+            trace_model("error", call_id, secret, code="cancelled", elapsed_ms=round((monotonic() - started) * 1000))
+            raise
+        elapsed = round((monotonic() - started) * 1000)
+        try:
+            payload = response.json()
+        except (ValueError, RecursionError):
+            payload = response.text
+        status = response.status_code
+        trace_model("response", call_id, secret, status=status, elapsed_ms=elapsed, body=payload)
+        if not response.is_success:
             if status in {401, 403}:
                 message = "模型服务未接受当前凭据"
             elif status == 429:
@@ -139,7 +175,19 @@ class ModelClient:
             else:
                 message = f"模型服务请求失败（HTTP {status}）"
             raise SourceError("unavailable", message, retryable=status == 429 or status >= 500,
-                              cause="http_status", http_status=status) from None
+                              cause="http_status", http_status=status)
+        return self._message(payload, native_wiki)
+
+    async def _send(self, endpoint: str, body: dict) -> httpx.Response:
+        try:
+            async with asyncio.timeout(self.config.timeout):
+                return await self._client.post(
+                    endpoint,
+                    json=body,
+                    headers={"Authorization": f"Bearer {self.config.api_key}"},
+                    follow_redirects=False,
+                    timeout=self.config.timeout,
+                )
         except httpx.TimeoutException as error:
             timeout_causes = {
                 httpx.ConnectTimeout: ("connect_timeout", "连接模型服务超时"),
@@ -155,8 +203,13 @@ class ModelClient:
         except (httpx.RequestError, ValueError):
             raise SourceError("unavailable", "模型请求连接或传输失败", retryable=True, cause="connection_error") from None
 
+    @staticmethod
+    def _message(payload, native_wiki: bool) -> dict:
         try:
-            message = response.json()["choices"][0]["message"]
+            if native_wiki and isinstance(payload, dict) and payload.get("error"):
+                # DeepSeek can report a server-side tool/generation error with HTTP 200.
+                raise SourceError("unavailable", "模型原生联网请求失败。", retryable=True, cause="native_web_error")
+            message = payload["choices"][0]["message"]
             if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
                 raise ValueError("Expected an assistant message")
             content = message.get("content")
@@ -183,6 +236,11 @@ class ModelClient:
                     normalized["reasoning_content"] = message["reasoning_content"]
             if not calls and (not isinstance(content, str) or not content.strip()):
                 raise ValueError("Empty assistant response")
+            if native_wiki:
+                annotations = message.get("annotations", [])
+                if calls or not isinstance(annotations, list):
+                    raise ValueError("Malformed native web response")
+                normalized["annotations"] = annotations
             return normalized
         except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
             raise SourceError("invalid_response", "模型返回了不完整的聊天响应") from None
@@ -192,7 +250,7 @@ class ModelClient:
             [
                 {
                     "role": "system",
-                    "content": self.judge_prompt,
+                    "content": self.judge_prompt() if callable(self.judge_prompt) else self.judge_prompt,
                 },
                 {"role": "user", "content": json.dumps(candidate, ensure_ascii=False)},
             ]

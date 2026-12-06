@@ -12,4 +12,4 @@ def load_prompt(name: str) -> str:
 
 
 def load_prompts() -> dict[str, str]:
-    return {name: load_prompt(name) for name in ("chat", "tool_limit", "summary", "proactive", "judge")}
+    return {name: load_prompt(name) for name in ("judge", "proactive")}

@@ -44,7 +44,9 @@ _SCOPE_CHECK = """CHECK (
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS save_profiles (
     id TEXT PRIMARY KEY, directory_name TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
-    source TEXT NOT NULL, updated_at TEXT NOT NULL
+    source TEXT NOT NULL, updated_at TEXT NOT NULL,
+    last_epoch TEXT, last_game_date_index INTEGER, last_game_time_hhmm INTEGER,
+    player_name TEXT, last_balance INTEGER, last_location TEXT, last_observed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL
@@ -93,7 +95,8 @@ CREATE TABLE IF NOT EXISTS plans (
     version INTEGER NOT NULL, source TEXT NOT NULL CHECK(source IN ('chat','ui')),
     source_message_id TEXT REFERENCES conversation_messages(id), evidence_quote TEXT,
     constraints_value TEXT, trigger TEXT, expires TEXT, due_at_utc TEXT,
-    goal_id TEXT REFERENCES plans(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    goal_id TEXT REFERENCES plans(id), needs_recheck INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     {_SCOPE_CHECK}, CHECK (
        (kind='goal' AND state IN ('active','paused','completed','cancelled') AND trigger IS NULL)
        OR (kind='reminder' AND state IN ('pending','paused','delivered','cancelled','expired') AND trigger IS NOT NULL)
@@ -135,6 +138,25 @@ CREATE TABLE IF NOT EXISTS notices (
     {_SCOPE_CHECK}
 );
 CREATE INDEX IF NOT EXISTS notice_open ON notices(state,kind);
+CREATE TABLE IF NOT EXISTS plan_state_history (
+    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id),
+    save_profile_id TEXT REFERENCES save_profiles(id),
+    op TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
+    game_date_index INTEGER, game_time_hhmm INTEGER, load_epoch TEXT,
+    timeline_bound INTEGER NOT NULL DEFAULT 0, needs_recheck INTEGER NOT NULL DEFAULT 0,
+    rolled_back INTEGER NOT NULL DEFAULT 0, snapshot_payload TEXT, source_utterance TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS plan_history_plan ON plan_state_history(plan_id,created_at);
+CREATE INDEX IF NOT EXISTS plan_history_save ON plan_state_history(save_profile_id,rolled_back,timeline_bound);
+CREATE TABLE IF NOT EXISTS screenshot_frames (
+    id TEXT PRIMARY KEY, save_profile_id TEXT REFERENCES save_profiles(id),
+    load_epoch TEXT, game_date_index INTEGER, game_time_hhmm INTEGER,
+    location TEXT, frame_hash TEXT NOT NULL, file_path TEXT NOT NULL,
+    byte_size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+    captured_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS screenshot_save ON screenshot_frames(save_profile_id,captured_at DESC);
 """
 
 
@@ -208,6 +230,18 @@ def _utc(value):
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _clock_coords(clock):
+    if not isinstance(clock, Mapping):
+        return None, None
+    try:
+        seasons = ("spring", "summer", "fall", "winter")
+        idx = (int(clock["year"]) - 1) * 112 + seasons.index(str(clock["season"]).lower()) * 28 + int(clock["day"]) - 1
+        hhmm = int(clock["time_hhmm"]) if clock.get("time_hhmm") is not None else None
+        return idx, hhmm
+    except (KeyError, TypeError, ValueError):
+        return None, None
+
+
 def _terms(value) -> list[str]:
     if value is None:
         return []
@@ -240,7 +274,7 @@ class Store:
         self._connection.execute("PRAGMA journal_mode = WAL")
         self._connection.execute("PRAGMA synchronous = NORMAL")
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-        if version > 3:
+        if version > 4:
             raise StoreError("unavailable", "数据库版本高于当前程序支持的版本。")
         migration = ""
         columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(conversation_messages)")}
@@ -248,7 +282,23 @@ class Store:
             migration += "ALTER TABLE conversation_messages ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;\n"
         if columns and "diagnostics" not in columns:
             migration += "ALTER TABLE conversation_messages ADD COLUMN diagnostics TEXT;\n"
-        self._connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + migration + "\nPRAGMA user_version = 3;\nCOMMIT;")
+        save_cols = {row["name"] for row in self._connection.execute("PRAGMA table_info(save_profiles)")}
+        if save_cols:
+            for col_def in (
+                ("last_epoch", "TEXT"),
+                ("last_game_date_index", "INTEGER"),
+                ("last_game_time_hhmm", "INTEGER"),
+                ("player_name", "TEXT"),
+                ("last_balance", "INTEGER"),
+                ("last_location", "TEXT"),
+                ("last_observed_at", "TEXT"),
+            ):
+                if col_def[0] not in save_cols:
+                    migration += f"ALTER TABLE save_profiles ADD COLUMN {col_def[0]} {col_def[1]};\n"
+        plan_cols = {row["name"] for row in self._connection.execute("PRAGMA table_info(plans)")}
+        if plan_cols and "needs_recheck" not in plan_cols:
+            migration += "ALTER TABLE plans ADD COLUMN needs_recheck INTEGER NOT NULL DEFAULT 0;\n"
+        self._connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + migration + "\nPRAGMA user_version = 4;\nCOMMIT;")
         self.recover_turns()
 
     def close(self):
@@ -853,8 +903,39 @@ class Store:
         ).fetchone():
             raise StoreError("not_found", "未找到同范围内可关联的目标。")
 
-    def _change_plan_row(self, db, command, auth_scope, action):
+    def _record_plan_history(self, db, plan_row, op, from_state, to_state, *,
+                             game_clock=None, load_epoch=None, timeline_bound=False,
+                             snapshot_payload=None, source_utterance=None, created_at=None):
+        day_idx, hhmm = _clock_coords(game_clock)
+        epoch_str = str(load_epoch) if load_epoch is not None else None
+        save_id = plan_row["save_profile_id"]
+        if save_id and (day_idx is None or epoch_str is None):
+            prof = db.execute(
+                "SELECT last_epoch,last_game_date_index,last_game_time_hhmm FROM save_profiles WHERE id=?",
+                (save_id,),
+            ).fetchone()
+            if prof:
+                if day_idx is None:
+                    day_idx, hhmm = prof["last_game_date_index"], prof["last_game_time_hhmm"]
+                if epoch_str is None:
+                    epoch_str = prof["last_epoch"]
+        db.execute(
+            """INSERT INTO plan_state_history(
+                id,plan_id,save_profile_id,op,from_state,to_state,
+                game_date_index,game_time_hhmm,load_epoch,timeline_bound,
+                needs_recheck,rolled_back,snapshot_payload,source_utterance,created_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,0,0,?,?,?)""",
+            (_id(), plan_row["id"], save_id, op, from_state, to_state,
+             day_idx, hhmm, epoch_str, 1 if timeline_bound else 0,
+             _json(snapshot_payload) if snapshot_payload is not None else None,
+             source_utterance[:2000] if isinstance(source_utterance, str) and source_utterance.strip() else None,
+             created_at or _now()),
+        )
+
+    def _change_plan_row(self, db, command, auth_scope, action, *,
+                         game_clock=None, load_epoch=None, source_utterance=None):
         source, _, turn_id, _, _, _, quote = action
+        utterance = source_utterance if source_utterance is not None else quote
         op = command["op"]
         now = _now()
         if op == "create":
@@ -885,6 +966,13 @@ class Store:
                  and trigger["kind"] == "wall_at" else None, goal_id, now, now),
             )
             self._edit_tags(db, plan_id, 1, command.get("tag_codes"), "tag_codes" in command, True, source)
+            created_row = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            is_timeline = scope == "save" and (kind == "goal" or (trigger and trigger.get("kind") != "wall_at"))
+            self._record_plan_history(
+                db, created_row, "create", None, DEFAULT_PLAN_STATE[kind],
+                game_clock=game_clock, load_epoch=load_epoch, timeline_bound=bool(is_timeline),
+                source_utterance=utterance, created_at=now,
+            )
             return plan_id
 
         row = self._plan_row(db, command.get("plan_id"), auth_scope)
@@ -901,10 +989,18 @@ class Store:
         fields = set(command) - {"op", "plan_id", "expected_version", "evidence"}
         if fields - editable or (op != "edit" and fields):
             raise StoreError("invalid_input", "该操作包含不可修改的字段。")
-        state = row["state"]
+        prev_state = row["state"]
+        state = prev_state
+        prev_snapshot = None
         if op == "edit":
             if not fields:
                 raise StoreError("invalid_input", "请提供要修改的计划内容。")
+            prev_snapshot = {
+                "title": row["title"], "original_text": row["original_text"],
+                "constraints": _load(row["constraints_value"]),
+                "trigger": _load(row["trigger"]), "expires": _load(row["expires"]),
+                "goal_id": row["goal_id"],
+            }
             title = _text(command.get("title", row["title"]), "计划标题", 160)
             original = _text(command.get("original_text", row["original_text"]), "计划内容", 2000)
             trigger = _load(row["trigger"])
@@ -919,7 +1015,7 @@ class Store:
                 self._check_goal(db, goal_id, scope_key)
             db.execute(
                 """UPDATE plans SET title=?,original_text=?,version=?,constraints_value=?,trigger=?,expires=?,
-                        due_at_utc=?,goal_id=?,updated_at=? WHERE id=?""",
+                        due_at_utc=?,goal_id=?,needs_recheck=0,updated_at=? WHERE id=?""",
                 (title, original, version, _json(constraints) if constraints else None,
                  _json(trigger) if trigger else None, _json(expires) if expires else None,
                  _utc(trigger["due_at_utc"]) if trigger and trigger["kind"] == "wall_at" else None,
@@ -936,22 +1032,38 @@ class Store:
             if state not in allowed:
                 raise StoreError("conflict", "当前状态不支持这个操作。")
             state = target
-            db.execute("UPDATE plans SET state=?,version=?,updated_at=? WHERE id=?", (state, version, now, plan_id))
+            db.execute("UPDATE plans SET state=?,version=?,needs_recheck=0,updated_at=? WHERE id=?",
+                       (state, version, now, plan_id))
 
         self._edit_tags(db, plan_id, version, command.get("tag_codes"), "tag_codes" in fields,
                         "original_text" in fields, source)
         self._invalidate_plan_notices(db, plan_id, include_dependents=kind == "goal")
+        trig_obj = _load(row["trigger"])
+        is_timeline = row["scope"] == "save" and (kind == "goal" or (trig_obj and trig_obj.get("kind") != "wall_at"))
+        self._record_plan_history(
+            db, row, op, prev_state, state,
+            game_clock=game_clock, load_epoch=load_epoch, timeline_bound=bool(is_timeline),
+            snapshot_payload=prev_snapshot, source_utterance=utterance, created_at=now,
+        )
         if kind == "goal" and state in {"cancelled", "completed"}:
             dependents = db.execute(
-                "SELECT id,version FROM plans WHERE goal_id=? AND state IN ('pending','paused')", (plan_id,)
+                "SELECT * FROM plans WHERE goal_id=? AND state IN ('pending','paused')", (plan_id,)
             ).fetchall()
             for dependent in dependents:
                 db.execute("UPDATE plans SET state='cancelled',version=version+1,updated_at=? WHERE id=?",
                            (now, dependent["id"]))
                 self._edit_tags(db, dependent["id"], dependent["version"] + 1, None, False, False, source)
+                dep_trig = _load(dependent["trigger"])
+                dep_tl = dependent["scope"] == "save" and dep_trig and dep_trig.get("kind") != "wall_at"
+                self._record_plan_history(
+                    db, dependent, "cancel", dependent["state"], "cancelled",
+                    game_clock=game_clock, load_epoch=load_epoch, timeline_bound=bool(dep_tl),
+                    source_utterance=utterance, created_at=now,
+                )
         return plan_id
 
-    def change_plan(self, command, scope, *, turn_id=None, request_id=None):
+    def change_plan(self, command, scope, *, turn_id=None, request_id=None,
+                    game_clock=None, load_epoch=None, source_utterance=None):
         if not isinstance(command, Mapping) or command.get("op") not in {
             "create", "edit", "pause", "resume", "complete", "cancel"
         }:
@@ -965,7 +1077,10 @@ class Store:
             action, previous = self._action(db, command, scope, turn_id, request_id, "plan")
             if previous is not None:
                 return previous
-            plan_id = self._change_plan_row(db, command, scope, action)
+            plan_id = self._change_plan_row(
+                db, command, scope, action,
+                game_clock=game_clock, load_epoch=load_epoch, source_utterance=source_utterance,
+            )
             row = self._plan_row(db, plan_id, scope)
             return self._record_receipt(db, action, {**self._plan(db, row), "plan_id": plan_id})
 
@@ -1282,12 +1397,13 @@ class Store:
         return row
 
     def queue_notice(self, kind, dedupe_key, text, *, scope=None, epoch=None, plan_id=None, plan_version=None,
-                     conversation_id=None, evidence=None, valid_until=None, conditions=None):
+                     conversation_id=None, evidence=None, valid_until=None, conditions=None,
+                     external_bridge: bool = False):
         if kind not in {"opportunity", "reminder"}:
             raise StoreError("invalid_input", "通知种类无效。")
         _text(text, "通知内容", 2000)
         _text(dedupe_key, "通知去重键", 450)
-        if kind == "opportunity" and (scope is None or epoch is None or not conversation_id or valid_until is None):
+        if kind == "opportunity" and (scope is None or epoch is None or (not conversation_id and not external_bridge) or valid_until is None):
             raise StoreError("invalid_input", "主动机会必须有存档、语境和有效期限。")
         if valid_until is not None:
             valid_until = _utc(valid_until)
@@ -1420,7 +1536,7 @@ class Store:
                     ORDER BY p.due_at_utc NULLS LAST,p.created_at,p.id"""
             )]
 
-    def expire_reminder(self, plan_id, expected_version):
+    def expire_reminder(self, plan_id, expected_version, *, game_clock=None, load_epoch=None):
         with self._write() as db:
             row = db.execute(
                 "SELECT * FROM plans WHERE id=? AND version=? AND kind='reminder' AND state IN ('pending','paused')",
@@ -1428,12 +1544,20 @@ class Store:
             ).fetchone()
             if row is None:
                 return False
-            db.execute("UPDATE plans SET state='expired',version=version+1,updated_at=? WHERE id=?", (_now(), plan_id))
+            now = _now()
+            db.execute("UPDATE plans SET state='expired',version=version+1,updated_at=? WHERE id=?", (now, plan_id))
             self._edit_tags(db, plan_id, row["version"] + 1, None, False, False, "ui")
             self._invalidate_plan_notices(db, plan_id, state="expired")
+            trig = _load(row["trigger"])
+            is_tl = row["scope"] == "save" and trig and trig.get("kind") != "wall_at"
+            self._record_plan_history(
+                db, row, "expire", row["state"], "expired",
+                game_clock=game_clock, load_epoch=load_epoch, timeline_bound=bool(is_tl), created_at=now,
+            )
             return True
 
-    def ack_notice(self, notice_id, attempt_version, scope=None, conversation_id=None, epoch=None):
+    def ack_notice(self, notice_id, attempt_version, scope=None, conversation_id=None, epoch=None, *,
+                   game_clock=None, external_bridge: bool = False):
         attempt_version = _integer(attempt_version, "通知版本", 1)
         clause, params = self._notice_visibility(scope, "n")
         with self._write() as db:
@@ -1442,7 +1566,7 @@ class Store:
             ).fetchone()
             if notice is None:
                 raise StoreError("not_found", "未找到可访问的通知。")
-            if notice["kind"] == "opportunity" and (
+            if notice["kind"] == "opportunity" and not external_bridge and (
                 not conversation_id or notice["conversation_id"] != conversation_id
             ):
                 raise StoreError("context_changed", "通知不属于当前显示的会话。")
@@ -1464,7 +1588,14 @@ class Store:
                 db.execute("UPDATE plans SET state='delivered',version=version+1,updated_at=? WHERE id=?",
                            (now, plan["id"]))
                 self._edit_tags(db, plan["id"], plan["version"] + 1, None, False, False, "ui")
-            else:
+                trig = _load(plan["trigger"])
+                is_tl = plan["scope"] == "save" and trig and trig.get("kind") != "wall_at"
+                self._record_plan_history(
+                    db, plan, "deliver", plan["state"], "delivered",
+                    game_clock=game_clock, load_epoch=epoch or notice["epoch"],
+                    timeline_bound=bool(is_tl), created_at=now,
+                )
+            elif conversation_id:
                 seq = self._allocate_message_seq(db, conversation_id)
                 db.execute(
                     """INSERT OR IGNORE INTO conversation_messages (
@@ -1475,3 +1606,244 @@ class Store:
                      notice["scope_key"], now, notice_id, notice["epoch"]),
                 )
             return self._notice(db.execute("SELECT * FROM notices WHERE id=?", (notice_id,)).fetchone())
+
+    # ── Phase 1 (DSH + MCP) extensions: save cursor, SL rollback, screenshots, companion brief ──
+
+    def update_save_cursor(self, save_id, epoch, game_clock=None, *,
+                           player_name=None, balance=None, location=None, observed_at=None):
+        day_idx, hhmm = _clock_coords(game_clock)
+        epoch_str = str(epoch) if epoch is not None else None
+        now = _now()
+        with self._write() as db:
+            self._require_profile(db, save_id)
+            row = db.execute("SELECT * FROM save_profiles WHERE id=?", (save_id,)).fetchone()
+            prev_epoch = row["last_epoch"]
+            prev_day = row["last_game_date_index"]
+            prev_time = row["last_game_time_hhmm"]
+            rollback = False
+            if (prev_epoch is not None and epoch_str is not None and prev_epoch != epoch_str
+                    and prev_day is not None and day_idx is not None):
+                if day_idx < prev_day or (day_idx == prev_day and (hhmm or 0) <= (prev_time or 0)):
+                    rollback = True
+            elif prev_day is not None and day_idx is not None:
+                if day_idx < prev_day or (day_idx == prev_day and hhmm is not None and prev_time is not None and hhmm < prev_time):
+                    rollback = True
+            db.execute(
+                """UPDATE save_profiles SET
+                     last_epoch = COALESCE(?, last_epoch),
+                     last_game_date_index = COALESCE(?, last_game_date_index),
+                     last_game_time_hhmm = COALESCE(?, last_game_time_hhmm),
+                     player_name = COALESCE(?, player_name),
+                     display_name = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE display_name END,
+                     last_balance = COALESCE(?, last_balance),
+                     last_location = COALESCE(?, last_location),
+                     last_observed_at = COALESCE(?, last_observed_at),
+                     updated_at = ?
+                   WHERE id = ?""",
+                (epoch_str, day_idx, hhmm, player_name, player_name, player_name, player_name,
+                 balance, location, observed_at, now, save_id),
+            )
+            return {
+                "rollback_detected": rollback,
+                "previous": {"epoch": prev_epoch, "game_date_index": prev_day, "game_time_hhmm": prev_time},
+                "current": {"epoch": epoch_str, "game_date_index": day_idx, "game_time_hhmm": hhmm},
+            }
+
+    def rollback_save_timeline(self, save_id, current_epoch, current_clock):
+        cur_day, cur_time = _clock_coords(current_clock)
+        if cur_day is None:
+            return {"rolled_back_reminders": [], "recheck_goals": [], "date_check_reminders": []}
+        epoch_str = str(current_epoch) if current_epoch is not None else ""
+        cur_time_val = cur_time if cur_time is not None else 600
+        now = _now()
+        rolled_back_reminders = []
+        recheck_goals = []
+        date_check_reminders = []
+        with self._write() as db:
+            self._require_profile(db, save_id)
+            rows = db.execute(
+                """SELECT h.*, p.kind, p.title, p.state AS current_plan_state, p.version AS current_plan_version
+                   FROM plan_state_history h
+                   JOIN plans p ON p.id = h.plan_id
+                   WHERE h.save_profile_id = ? AND h.rolled_back = 0 AND h.timeline_bound = 1
+                     AND p.scope = 'save' AND h.game_date_index IS NOT NULL
+                     AND (
+                         h.game_date_index > ?
+                         OR (h.game_date_index = ? AND COALESCE(h.game_time_hhmm, 0) >= ? AND COALESCE(h.load_epoch, '') != ?)
+                     )
+                   ORDER BY h.created_at ASC, h.rowid ASC""",
+                (save_id, cur_day, cur_day, cur_time_val, epoch_str),
+            ).fetchall()
+            if not rows:
+                return {"rolled_back_reminders": [], "recheck_goals": [], "date_check_reminders": []}
+            by_plan = {}
+            for row in rows:
+                by_plan.setdefault(row["plan_id"], []).append(row)
+            for plan_id, items in by_plan.items():
+                kind = items[0]["kind"]
+                if kind == "reminder":
+                    delivery_or_expiry = [item for item in items if item["to_state"] in {"delivered", "expired"}]
+                    if delivery_or_expiry and items[0]["current_plan_state"] in {"delivered", "expired"}:
+                        earliest_id = delivery_or_expiry[0]["id"]
+                        prior = db.execute(
+                            """SELECT to_state FROM plan_state_history
+                               WHERE plan_id = ? AND rolled_back = 0 AND id != ?
+                                 AND created_at <= ?
+                                 AND NOT (
+                                     game_date_index IS NOT NULL AND (
+                                         game_date_index > ?
+                                         OR (game_date_index = ? AND COALESCE(game_time_hhmm, 0) >= ? AND COALESCE(load_epoch, '') != ?)
+                                     )
+                                 )
+                               ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                            (plan_id, earliest_id, delivery_or_expiry[0]["created_at"],
+                             cur_day, cur_day, cur_time_val, epoch_str),
+                        ).fetchone()
+                        target_state = (prior["to_state"] if prior and prior["to_state"] in {"pending", "paused"}
+                                        else (delivery_or_expiry[0]["from_state"] if delivery_or_expiry[0]["from_state"] in {"pending", "paused"} else "pending"))
+                        db.execute(
+                            "UPDATE plans SET state=?, version=version+1, needs_recheck=0, updated_at=? WHERE id=?",
+                            (target_state, now, plan_id),
+                        )
+                        self._edit_tags(db, plan_id, items[0]["current_plan_version"] + 1, None, False, False, "ui")
+                        for item in delivery_or_expiry:
+                            db.execute("UPDATE plan_state_history SET rolled_back=1 WHERE id=?", (item["id"],))
+                        # Revoke any previously delivered/queued reminder notice so queue_notice can fire again.
+                        db.execute(
+                            """UPDATE notices SET state='revoked', attempt_version=attempt_version+1,
+                                   change_seq=?, updated_at=?
+                               WHERE plan_id=? AND kind='reminder' AND state IN ('delivered','queued','expired')""",
+                            (self._notice_sequence(db), now, plan_id),
+                        )
+                        rolled_back_reminders.append({"plan_id": plan_id, "title": items[0]["title"], "restored_state": target_state})
+                    cross_day_creates = [item for item in items if item["op"] == "create" and item["game_date_index"] > cur_day]
+                    if cross_day_creates and items[0]["current_plan_state"] in {"pending", "paused"}:
+                        db.execute("UPDATE plans SET needs_recheck=1, updated_at=? WHERE id=?", (now, plan_id))
+                        date_check_reminders.append({"plan_id": plan_id, "title": items[0]["title"]})
+                elif kind == "goal":
+                    completed_items = [item for item in items if item["to_state"] == "completed"]
+                    if completed_items and items[0]["current_plan_state"] == "completed":
+                        db.execute("UPDATE plans SET needs_recheck=1, updated_at=? WHERE id=?", (now, plan_id))
+                        for item in completed_items:
+                            db.execute("UPDATE plan_state_history SET needs_recheck=1 WHERE id=?", (item["id"],))
+                        recheck_goals.append({"plan_id": plan_id, "title": items[0]["title"]})
+            return {
+                "rolled_back_reminders": rolled_back_reminders,
+                "recheck_goals": recheck_goals,
+                "date_check_reminders": date_check_reminders,
+            }
+
+    def resolve_plan_recheck(self, plan_id, scope, action, *, game_clock=None, load_epoch=None):
+        """Confirm a rollback-flagged goal ('restore' to active, or 'keep' completed)."""
+        if action not in {"restore", "keep"}:
+            raise StoreError("invalid_input", "确认动作必须是 restore 或 keep。")
+        now = _now()
+        with self._write() as db:
+            row = self._plan_row(db, plan_id, scope)
+            version = row["version"] + 1
+            if action == "restore" and row["kind"] == "goal" and row["state"] == "completed":
+                db.execute(
+                    "UPDATE plans SET state='active', version=?, needs_recheck=0, updated_at=? WHERE id=?",
+                    (version, now, plan_id),
+                )
+                self._edit_tags(db, plan_id, version, None, False, False, "ui")
+                db.execute(
+                    "UPDATE plan_state_history SET rolled_back=1, needs_recheck=0 WHERE plan_id=? AND needs_recheck=1",
+                    (plan_id,),
+                )
+                self._record_plan_history(
+                    db, row, "rollback_restore", "completed", "active",
+                    game_clock=game_clock, load_epoch=load_epoch, timeline_bound=True, created_at=now,
+                )
+            else:
+                db.execute("UPDATE plans SET needs_recheck=0, updated_at=? WHERE id=?", (now, plan_id))
+                db.execute("UPDATE plan_state_history SET needs_recheck=0 WHERE plan_id=? AND needs_recheck=1", (plan_id,))
+            return self._plan(db, self._plan_row(db, plan_id, scope))
+
+    def save_screenshot_frame(self, save_id, file_path, frame_hash, byte_size, width, height, *,
+                              load_epoch=None, game_clock=None, location=None, max_keep=30):
+        day_idx, hhmm = _clock_coords(game_clock)
+        now = _now()
+        frame_id = _id()
+        evicted_paths = []
+        with self._write() as db:
+            if save_id is not None:
+                self._require_profile(db, save_id)
+            db.execute(
+                """INSERT INTO screenshot_frames(
+                    id,save_profile_id,load_epoch,game_date_index,game_time_hhmm,location,
+                    frame_hash,file_path,byte_size,width,height,captured_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (frame_id, save_id, str(load_epoch) if load_epoch is not None else None,
+                 day_idx, hhmm, location, frame_hash, str(file_path), byte_size, width, height, now),
+            )
+            rows = db.execute(
+                """SELECT id,file_path FROM screenshot_frames
+                   WHERE save_profile_id IS ? ORDER BY captured_at DESC, rowid DESC""",
+                (save_id,),
+            ).fetchall()
+            if len(rows) > max_keep:
+                stale = rows[max_keep:]
+                evicted_paths = [row["file_path"] for row in stale]
+                db.executemany("DELETE FROM screenshot_frames WHERE id=?", ((row["id"],) for row in stale))
+        return {"id": frame_id, "file_path": str(file_path), "evicted_paths": evicted_paths}
+
+    def list_screenshots(self, save_id, limit=10):
+        limit = _integer(limit, "截图数量", 1, 50)
+        with self._read() as db:
+            rows = db.execute(
+                """SELECT * FROM screenshot_frames
+                   WHERE save_profile_id IS ? ORDER BY captured_at DESC, rowid DESC LIMIT ?""",
+                (save_id, limit),
+            ).fetchall()
+            return {"items": [dict(row) for row in rows]}
+
+    def get_screenshot_frame(self, screenshot_id, save_id=None):
+        with self._read() as db:
+            if save_id is None:
+                row = db.execute("SELECT * FROM screenshot_frames WHERE id=?", (screenshot_id,)).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT * FROM screenshot_frames WHERE id=? AND save_profile_id IS ?",
+                    (screenshot_id, save_id),
+                ).fetchone()
+            return dict(row) if row else None
+
+    def companion_brief(self, save_id=None, *, goal_limit=12, reminder_limit=8):
+        goals = self.search_plans(save_id, kind="goal", states=["active", "paused"], limit=goal_limit)["items"]
+        reminders = self.search_plans(save_id, kind="reminder", states=["pending", "paused"], limit=reminder_limit)["items"]
+        rechecks = self.search_plans(save_id, kind="all", states=["active", "pending", "paused", "completed"], limit=20)["items"]
+        recheck_items = [item for item in rechecks if item.get("needs_recheck")]
+        prefs = [
+            {"key": p["key"], "value": p["value"], "scope": p["scope"], "id": p["id"]}
+            for p in self.preferences(save_id)["items"] if p.get("effective")
+        ]
+        profile = None
+        if save_id:
+            with self._read() as db:
+                row = db.execute("SELECT * FROM save_profiles WHERE id=?", (save_id,)).fetchone()
+                profile = dict(row) if row else None
+        return {
+            "save_profile": profile,
+            "preferences": prefs,
+            "goals": [
+                {
+                    "goal_id": g["id"], "title": g["title"], "state": g["state"], "scope": g["scope"],
+                    "constraints": g["constraints"], "tag_codes": g["tag_codes"],
+                    "needs_recheck": bool(g.get("needs_recheck")),
+                }
+                for g in goals
+            ],
+            "reminders": [
+                {
+                    "reminder_id": r["id"], "title": r["title"], "state": r["state"], "scope": r["scope"],
+                    "trigger": r["trigger"], "goal_id": r["goal_id"],
+                    "needs_recheck": bool(r.get("needs_recheck")),
+                }
+                for r in reminders
+            ],
+            "pending_rechecks": [
+                {"plan_id": p["id"], "kind": p["kind"], "title": p["title"], "state": p["state"]}
+                for p in recheck_items
+            ],
+        }
