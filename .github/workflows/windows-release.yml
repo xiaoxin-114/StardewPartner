@@ -1,72 +1,64 @@
-name: Windows release
+name: Windows Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
-  contents: read
-
-env:
-  PYTHONUTF8: '1'
+  contents: write
 
 jobs:
   release:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
+
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - run: python -m pip install -c requirements.lock ".[dev]"
-      - run: python -m pytest -q
-      - run: node --check dsh/stardew-bridge.mjs
-      - run: python scripts/package_windows.py "$env:GITHUB_REF_NAME"
-      - name: Smoke test the packaged Windows service
+          node-version: '24'
+
+      - run: npm run check
+      - run: npm test
+
+      - name: Build Windows plugin bundle
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '0.3.0' }
+          node scripts/package_windows.mjs $tag
+
+      - name: Smoke test the packaged Windows plugin bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Expand-Archive (Get-Item dist/*.zip).FullName "$env:RUNNER_TEMP/package"
-          Set-Location "$env:RUNNER_TEMP/package/StardewPartner"
-          .\setup.cmd
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path dsh\stardew.cordis.patch.yml) -or !(Test-Path dsh\stardew-bridge.mjs) -or !(Test-Path scripts\run_dsh_companion.py)) {
-            throw 'Missing packaged DSH launcher assets'
-          }
-          $env:STARDEW_PARTNER_DATA_DIR = "$env:RUNNER_TEMP/assistant-data"
-          $process = Start-Process .\.venv\Scripts\python.exe -ArgumentList '-m', 'stardew_partner.companion_service' -PassThru
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '0.3.0' }
+          $ver = $tag.TrimStart('v')
+          $bundle = "dist\StardewPartner-windows-plugin-$ver.zip"
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'stardew-smoke'
+          if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
+          Expand-Archive -Path $bundle -DestinationPath $smokeRoot
+          Push-Location (Join-Path $smokeRoot 'StardewPartner')
           try {
-            $ready = $false
-            for ($i = 0; $i -lt 30; $i++) {
-              try {
-                $health = Invoke-RestMethod http://127.0.0.1:8766/health
-                if ($health.status -eq 'ok') { $ready = $true; break }
-              } catch { Start-Sleep -Seconds 1 }
+            $env:STARDEW_PARTNER_DATA_DIR = Join-Path $smokeRoot 'data'
+            cmd /c setup.cmd
+            if ($LASTEXITCODE -ne 0) { throw "setup.cmd exited with $LASTEXITCODE" }
+            if (-not (Test-Path (Join-Path $env:STARDEW_PARTNER_DATA_DIR 'config.json'))) {
+              throw "config.json was not initialized"
             }
-            if (!$ready -or !(Test-Path config.local.toml) -or !(Test-Path "$env:STARDEW_PARTNER_DATA_DIR/logs/stardew-partner.log")) {
-              throw 'Packaged companion service failed its startup check'
-            }
-            $brief = Invoke-RestMethod http://127.0.0.1:8766/bridge/brief
-            if (!$brief.brief_text) { throw 'Missing companion brief output' }
-            $mcpInit = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8766/mcp -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-            if ($mcpInit.result.serverInfo.name -ne 'stardew-partner') { throw 'MCP initialize failed' }
+            node --check src/index.mjs
+            if ($LASTEXITCODE -ne 0) { throw "node --check failed" }
           } finally {
-            if (!$process.HasExited) { taskkill /PID $process.Id /T /F }
+            Pop-Location
           }
+
       - name: Publish release with Windows bundle
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $bundle = (Get-Item dist/*.zip).FullName
-          $flags = @('--verify-tag', '--title', $tag, '--notes-from-tag')
-          if ($tag.Contains('-')) { $flags += '--prerelease' }
-          gh release create $tag $bundle @flags
+          $ver = $tag.TrimStart('v')
+          $bundle = "dist\StardewPartner-windows-plugin-$ver.zip"
+          gh release create $tag $bundle --verify-tag --title $tag --notes-from-tag

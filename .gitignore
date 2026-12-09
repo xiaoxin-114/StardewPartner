@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 *.py[cod]
 *.egg-info/
+node_modules/
 dist/
 build/
 frontend/node_modules/
