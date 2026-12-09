@@ -16,6 +16,20 @@ import { WikiSource } from './wiki-source.mjs'
 
 export const name = 'stardew-partner'
 export const inject = ['agents', 'tools']
+export const STARDEW_PRESET_ID = 'stardew-partner'
+
+export function getAgentPreset(agent) {
+  return (
+    agent?.session?.header?.agentPreset
+    ?? agent?.session?.meta?.agentPreset
+    ?? agent?.meta?.agentPreset
+    ?? null
+  )
+}
+
+export function isStardewAgent(agent) {
+  return getAgentPreset(agent) === STARDEW_PRESET_ID
+}
 
 function parseProviderModel(spec) {
   if (!spec || typeof spec !== 'string') return null
@@ -95,9 +109,9 @@ export function apply(ctx, pluginConfig = {}) {
   function resolveLiveAgent() {
     if (activeAgentId) {
       const live = ctx.agents.get(activeAgentId)
-      if (live) return live
+      if (live && isStardewAgent(live)) return live
     }
-    const all = ctx.agents.list()
+    const all = ctx.agents.list().filter(isStardewAgent)
     if (all.length > 0) {
       activeAgentId = all[all.length - 1].id
       return all[all.length - 1]
@@ -143,10 +157,12 @@ export function apply(ctx, pluginConfig = {}) {
     }
   }
 
-  // Register all Stardew native tools directly into DSH's tool registry.
+  // Register all Stardew native tools strictly scoped to `stardew-partner` preset sessions.
   const tools = createStardewTools(runtime)
   ctx.effect(() => {
-    const disposers = tools.map(tool => ctx.tools.register(tool))
+    const disposers = tools.map(tool => ctx.tools.register(tool, {
+      when: ({ agent }) => isStardewAgent(agent),
+    }))
     return () => {
       for (const dispose of disposers) {
         try { dispose?.() } catch { /* ignore */ }
@@ -154,16 +170,15 @@ export function apply(ctx, pluginConfig = {}) {
     }
   })
 
-  // Apply configured `temperature` (and optional `maxTokens`) to DSH model requests.
+  // Apply configured `temperature` (and optional `maxTokens`) ONLY to `stardew-partner` sessions.
   ctx.on('agent/request', async ({ agent }, next) => {
     const base = await next()
     if (!base || typeof base !== 'object') return base
+    if (!isStardewAgent(agent)) {
+      return base
+    }
     if (base.provider && base.model) {
       runtime.lastObservedModel = `${base.provider}/${base.model}`
-    }
-    const preset = agent?.meta?.agentPreset
-    if (preset && preset !== 'stardew-partner') {
-      return base
     }
     const cfg = configManager.get()
     const patched = { ...base }
@@ -176,8 +191,9 @@ export function apply(ctx, pluginConfig = {}) {
     return patched
   })
 
-  // Track DSH agent lifecycle and user activity.
+  // Track lifecycle and user activity ONLY for `stardew-partner` sessions.
   ctx.on('agent/created', ({ agent }) => {
+    if (!isStardewAgent(agent)) return
     activeAgentId = agent.id
     runtime.activeSessionId = String(agent.id)
     runtime.dshBusy = agent.status === 'running'
@@ -185,6 +201,7 @@ export function apply(ctx, pluginConfig = {}) {
   })
 
   ctx.on('agent/status', ({ agent }) => {
+    if (!isStardewAgent(agent)) return
     activeAgentId = agent.id
     runtime.activeSessionId = String(agent.id)
     runtime.dshBusy = agent.status === 'running'
@@ -194,6 +211,7 @@ export function apply(ctx, pluginConfig = {}) {
   })
 
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    if (!isStardewAgent(agent)) return
     activeAgentId = agent.id
     if (message?.id && !pluginMessageIds.has(message.id) && message?.source?.kind === 'user') {
       runtime.lastUserActivityMs = Date.now()
@@ -201,6 +219,7 @@ export function apply(ctx, pluginConfig = {}) {
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
+    if (!isStardewAgent(agent)) return
     if (activeAgentId === agent.id) {
       activeAgentId = null
       runtime.activeSessionId = null
@@ -235,9 +254,9 @@ export function apply(ctx, pluginConfig = {}) {
 
     const bootTimer = setTimeout(() => {
       if (disposed) return
-      if (process.env.STARDEW_AUTO_CREATE_SESSION !== '0' && ctx.agents.list().length === 0) {
+      if (process.env.STARDEW_AUTO_CREATE_SESSION === '1' && ctx.agents.list().filter(isStardewAgent).length === 0) {
         void ctx.agents.create({
-          meta: { agentPreset: 'stardew-partner' },
+          meta: { agentPreset: STARDEW_PRESET_ID },
         }).catch(() => undefined)
       }
       void runtime.pollOnce().catch(() => undefined)

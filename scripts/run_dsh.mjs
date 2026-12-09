@@ -59,7 +59,7 @@ function main() {
     cwd: ROOT,
     stdio: 'inherit',
     shell: useShell,
-    env: process.env,
+    env: { STARDEW_AUTO_CREATE_SESSION: '1', ...process.env },
   })
 
   const forwardSignal = (sig) => {

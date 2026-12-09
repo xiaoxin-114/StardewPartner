@@ -329,23 +329,25 @@ export class StardewRuntime {
 
   async handleSaveGoal(args) {
     if (args.op === 'create') {
-      if (!args.title || !args.scope) {
+      if (!args.title) {
         throw new DomainError(
           'clarification_required',
-          '创建目标必须传入 title（简短目标标题，如 "和阿比盖尔结婚"）和 scope（"save" 或 "global"）。请直接省略未使用的可选参数。',
+          '创建目标必须传入 title（简短目标标题，如 "和阿比盖尔结婚"）。请直接省略未使用的可选参数。',
         )
       }
-      const { saveId, epoch } = this._resolveSaveScope(args.scope, args.save_profile_id || null)
+      const { ident } = this._activeIdentity()
+      const scope = args.scope || ((args.save_profile_id || ident.status === 'loaded') ? 'save' : 'global')
+      const { saveId, epoch } = this._resolveSaveScope(scope, args.save_profile_id || null)
       const existing = this.store.searchPlans(saveId, { kind: 'goal', states: ['active', 'paused'], limit: 30 }).items
       const norm = args.title.trim().toLowerCase()
-      const dup = existing.find(item => item.title.trim().toLowerCase() === norm && item.scope === args.scope)
+      const dup = existing.find(item => item.title.trim().toLowerCase() === norm && item.scope === scope)
       if (dup) {
         return { status: 'already_exists', goal: dup, message: `已存在同名目标：${dup.title}` }
       }
       const clock = await this._currentClock(saveId, epoch)
       const saved = this.store.createPlan({
         kind: 'goal',
-        scope: args.scope,
+        scope,
         saveProfileId: saveId,
         title: args.title,
         tags: args.tags || [],
@@ -393,19 +395,21 @@ export class StardewRuntime {
         '缺少必填参数 title（简短提醒标题，例如 "阿比盖尔生日送礼物"）。不要只填在 source_utterance 里，也不要给未用字段填 0 或 "null"。',
       )
     }
-    if (!args.scope || !args.trigger_type) {
-      throw new DomainError('invalid_input', '创建提醒必须传入 title、scope 和 trigger_type。')
+    if (!args.trigger_type) {
+      throw new DomainError('invalid_input', '创建提醒必须传入 title 和 trigger_type。')
     }
-    if (args.trigger_type !== 'wall_time' && args.scope !== 'save') {
+    const scope = args.scope
+      || (args.trigger_type === 'wall_time' ? (args.save_profile_id ? 'save' : 'global') : 'save')
+    if (args.trigger_type !== 'wall_time' && scope !== 'save') {
       throw new DomainError('invalid_input', '游戏内日期、时刻或金币提醒的 scope 必须为 "save"。')
     }
-    const { saveId, epoch } = this._resolveSaveScope(args.scope, args.save_profile_id || null)
+    const { saveId, epoch } = this._resolveSaveScope(scope, args.save_profile_id || null)
     const clock = await this._currentClock(saveId, epoch)
     const tz = this.configManager.get().timezone
     const { trigger, expires } = buildNormalizedReminderSchedule(args, { timeZone: tz, now: this.now(), clock })
     const saved = this.store.createPlan({
       kind: 'reminder',
-      scope: args.scope,
+      scope,
       saveProfileId: saveId,
       title: args.title,
       trigger,

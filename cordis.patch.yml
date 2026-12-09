@@ -1,21 +1,12 @@
 # DeepSeek Harness (`dsh`) bundle overlay for dsh-stardew-partner
-# 纯 Node/TS 标准插件：注册星露谷陪玩人设（移除编程/终端工具）、原生工具、温度注入与后台陪伴。
-
-- id: agent-preset-registry
-  config:
-    default: stardew-partner
-
-- id: system-prompt
-  config:
-    personaPrefix: >-
-      你是《星露谷物语》陪玩助手。用自然、简短、口语化的中文回复，少用复杂表格、长列表或原始网址。
+# 仅新增独立的 `stardew-partner` 对话模式（陪玩专用），不改动 DSH 默认模式、默认系统提示词与其他模式配置。
 
 - insert:
     - id: preset-stardew-partner
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: stardew-partner
-        order: 0
+        order: 90
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'

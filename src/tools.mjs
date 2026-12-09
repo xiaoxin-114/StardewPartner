@@ -281,7 +281,7 @@ export function createStardewTools(runtime) {
             description: '可选：用户原话摘要（不能替代 title）。',
           },
         },
-        required: ['title', 'scope', 'trigger_type'],
+        required: ['title', 'trigger_type'],
       },
       async execute(args) {
         return runtime.handleCreateReminder(args)

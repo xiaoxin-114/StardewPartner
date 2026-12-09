@@ -1,7 +1,8 @@
 /**
  * Persistent SQLite store built on Node.js 24 built-in `node:sqlite` (`DatabaseSync`).
- * Schema v4 parity with save cursors, goals/reminders, preferences, SL rollback history,
- * notice queue, and screenshot ring buffer.
+ * 100% compatible with existing v0.2.0 Python SQLite databases (save_profiles, plans,
+ * plan_tags, preferences, notices + notice_counter, plan_state_history, screenshot_frames)
+ * as well as fresh v0.3.x databases.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -25,6 +26,11 @@ export class StoreError extends Error {
   }
 }
 
+const SCOPE_CHECK = `CHECK (
+  (scope = 'save' AND save_profile_id IS NOT NULL AND scope_key = ('save/' || save_profile_id))
+  OR (scope IN ('global', 'unbound') AND save_profile_id IS NULL AND scope_key = scope)
+)`
+
 const SCHEMA_V4 = `
 CREATE TABLE IF NOT EXISTS save_profiles (
   id TEXT PRIMARY KEY,
@@ -44,14 +50,14 @@ CREATE TABLE IF NOT EXISTS save_profiles (
 CREATE TABLE IF NOT EXISTS plans (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
-  scope TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK(scope IN ('global', 'save')),
   save_profile_id TEXT REFERENCES save_profiles(id),
   scope_key TEXT NOT NULL,
   title TEXT NOT NULL,
   original_text TEXT NOT NULL,
   state TEXT NOT NULL,
   version INTEGER NOT NULL,
-  source TEXT NOT NULL DEFAULT 'chat',
+  source TEXT NOT NULL DEFAULT 'chat' CHECK(source IN ('chat', 'ui')),
   source_message_id TEXT,
   evidence_quote TEXT,
   constraints_value TEXT,
@@ -61,7 +67,8 @@ CREATE TABLE IF NOT EXISTS plans (
   goal_id TEXT REFERENCES plans(id),
   needs_recheck INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  ${SCOPE_CHECK}
 );
 CREATE INDEX IF NOT EXISTS plans_scope_kind_state ON plans(scope_key, kind, state);
 CREATE INDEX IF NOT EXISTS reminder_goal ON plans(goal_id, state);
@@ -69,13 +76,16 @@ CREATE INDEX IF NOT EXISTS reminder_goal ON plans(goal_id, state);
 CREATE TABLE IF NOT EXISTS plan_tags (
   plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
   tag_code TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'ai' CHECK(source IN ('ai', 'user', 'default')),
+  plan_version INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (plan_id, tag_code)
 );
 
 CREATE TABLE IF NOT EXISTS plan_state_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT PRIMARY KEY,
   plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
-  save_profile_id TEXT,
+  save_profile_id TEXT REFERENCES save_profiles(id),
   op TEXT NOT NULL,
   from_state TEXT,
   to_state TEXT NOT NULL,
@@ -83,6 +93,8 @@ CREATE TABLE IF NOT EXISTS plan_state_history (
   game_time_hhmm INTEGER,
   load_epoch TEXT,
   timeline_bound INTEGER NOT NULL DEFAULT 0,
+  needs_recheck INTEGER NOT NULL DEFAULT 0,
+  rolled_back INTEGER NOT NULL DEFAULT 0,
   snapshot_payload TEXT,
   source_utterance TEXT,
   created_at TEXT NOT NULL
@@ -91,35 +103,51 @@ CREATE INDEX IF NOT EXISTS plan_history_save_time ON plan_state_history(save_pro
 
 CREATE TABLE IF NOT EXISTS preferences (
   id TEXT PRIMARY KEY,
-  scope TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK(scope IN ('global', 'save')),
   save_profile_id TEXT REFERENCES save_profiles(id),
   scope_key TEXT NOT NULL,
   key TEXT NOT NULL,
   value TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'active',
+  state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active', 'revoked')),
+  source_message_id TEXT,
+  evidence_quote TEXT,
   version INTEGER NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  ${SCOPE_CHECK}
 );
 CREATE INDEX IF NOT EXISTS pref_scope_key ON preferences(scope_key, key, state);
 
+CREATE TABLE IF NOT EXISTS notice_counter (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  sequence INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO notice_counter(id, sequence) VALUES (1, 0);
+
 CREATE TABLE IF NOT EXISTS notices (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,
-  dedupe_key TEXT UNIQUE NOT NULL,
-  text TEXT NOT NULL,
-  state TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('opportunity', 'reminder')),
+  state TEXT NOT NULL CHECK(state IN ('queued', 'revoked', 'delivered', 'expired')),
+  dedupe_key TEXT NOT NULL UNIQUE,
   attempt_version INTEGER NOT NULL DEFAULT 1,
-  save_profile_id TEXT,
+  change_seq INTEGER NOT NULL UNIQUE,
+  scope TEXT NOT NULL CHECK(scope IN ('global', 'save')),
+  save_profile_id TEXT REFERENCES save_profiles(id),
+  scope_key TEXT NOT NULL,
   epoch TEXT,
-  plan_id TEXT,
+  plan_id TEXT REFERENCES plans(id),
   plan_version INTEGER,
+  goal_version INTEGER,
+  conversation_id TEXT,
   evidence TEXT,
-  valid_until TEXT,
   conditions TEXT,
+  text TEXT NOT NULL,
+  valid_until TEXT,
+  delivered_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  ${SCOPE_CHECK}
 );
+CREATE INDEX IF NOT EXISTS notice_open ON notices(state, kind);
 
 CREATE TABLE IF NOT EXISTS screenshot_frames (
   id TEXT PRIMARY KEY,
@@ -133,9 +161,9 @@ CREATE TABLE IF NOT EXISTS screenshot_frames (
   game_date_index INTEGER,
   game_time_hhmm INTEGER,
   location TEXT,
-  created_at TEXT NOT NULL
+  captured_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS screenshot_save_time ON screenshot_frames(save_profile_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS screenshot_save_time ON screenshot_frames(save_profile_id, captured_at DESC);
 `
 
 function parseJson(raw, fallback = null) {
@@ -159,7 +187,7 @@ function scopeKeyFor(scope, saveProfileId) {
   if (!saveProfileId) {
     throw new StoreError('invalid_input', '单档操作需要明确的 save_profile_id。')
   }
-  return `save:${saveProfileId}`
+  return `save/${saveProfileId}`
 }
 
 export class Store {
@@ -175,15 +203,33 @@ export class Store {
       this.db.exec('PRAGMA journal_mode = WAL;')
     }
     this._migrate()
+    this._introspectSchema()
   }
 
   close() {
     this.db.close()
   }
 
+  _tableInfo(table) {
+    return this.db.prepare(`PRAGMA table_info(${table})`).all()
+  }
+
   _tableColumns(table) {
-    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all()
-    return new Set(rows.map(r => r.name))
+    return new Set(this._tableInfo(table).map(r => r.name))
+  }
+
+  _introspectSchema() {
+    const histIdCol = this._tableInfo('plan_state_history').find(c => c.name === 'id')
+    this._historyIdIsInteger = Boolean(histIdCol && String(histIdCol.type).toUpperCase().includes('INT'))
+
+    const shotCols = this._tableColumns('screenshot_frames')
+    this._screenshotTimeCol = shotCols.has('captured_at') ? 'captured_at' : 'created_at'
+
+    const tagCols = this._tableColumns('plan_tags')
+    this._planTagsHasMeta = tagCols.has('source') && tagCols.has('plan_version') && tagCols.has('updated_at')
+
+    const noticeCols = this._tableColumns('notices')
+    this._noticesHasScopeAndSeq = noticeCols.has('change_seq') && noticeCols.has('scope') && noticeCols.has('scope_key')
   }
 
   _migrate() {
@@ -206,6 +252,14 @@ export class Store {
     if (!planCols.has('needs_recheck')) {
       this.db.exec('ALTER TABLE plans ADD COLUMN needs_recheck INTEGER NOT NULL DEFAULT 0;')
     }
+    // Repair any v0.3.0 databases that wrote `save:<id>` instead of `save/<id>`.
+    for (const tbl of ['plans', 'preferences']) {
+      try {
+        this.db.exec(`UPDATE ${tbl} SET scope_key = 'save/' || substr(scope_key, 6) WHERE scope_key LIKE 'save:%';`)
+      } catch {
+        // ignore if CHECK constraint already guarantees `save/`
+      }
+    }
     this.db.exec('PRAGMA user_version = 4;')
   }
 
@@ -219,6 +273,13 @@ export class Store {
       try { this.db.exec('ROLLBACK') } catch { /* ignore */ }
       throw err
     }
+  }
+
+  _nextNoticeSeq() {
+    this.db.prepare('INSERT OR IGNORE INTO notice_counter(id, sequence) VALUES (1, 0)').run()
+    this.db.prepare('UPDATE notice_counter SET sequence = sequence + 1 WHERE id = 1').run()
+    const row = this.db.prepare('SELECT sequence FROM notice_counter WHERE id = 1').get()
+    return row ? row.sequence : 1
   }
 
   // ---- Save profiles & cursors ----
@@ -330,6 +391,19 @@ export class Store {
     }
   }
 
+  _writePlanTags(planId, tags, version, ts) {
+    for (const tag of [...new Set((tags || []).filter(t => VALID_TAGS.has(t)))]) {
+      if (this._planTagsHasMeta) {
+        this.db.prepare(
+          `INSERT OR REPLACE INTO plan_tags (plan_id, tag_code, source, plan_version, updated_at)
+           VALUES (?, ?, 'ai', ?, ?)`,
+        ).run(planId, tag, version, ts)
+      } else {
+        this.db.prepare('INSERT OR IGNORE INTO plan_tags (plan_id, tag_code) VALUES (?, ?)').run(planId, tag)
+      }
+    }
+  }
+
   _recordHistory(planRow, op, fromState, toState, {
     gameClock = null,
     loadEpoch = null,
@@ -351,25 +425,29 @@ export class Store {
         if (epochStr === null) epochStr = prof.last_epoch
       }
     }
-    this.db.prepare(
-      `INSERT INTO plan_state_history
-       (plan_id, save_profile_id, op, from_state, to_state, game_date_index, game_time_hhmm,
-        load_epoch, timeline_bound, snapshot_payload, source_utterance, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      planRow.id,
-      planRow.save_profile_id,
-      op,
-      fromState,
-      toState,
-      dayIdx,
-      hhmm,
-      epochStr,
-      timelineBound ? 1 : 0,
-      JSON.stringify({ title: planRow.title, kind: planRow.kind, trigger: parseJson(planRow.trigger) }),
-      sourceUtterance,
-      isoNow(now),
-    )
+    const snapshot = JSON.stringify({ title: planRow.title, kind: planRow.kind, trigger: parseJson(planRow.trigger) })
+    const ts = isoNow(now)
+    if (this._historyIdIsInteger) {
+      this.db.prepare(
+        `INSERT INTO plan_state_history
+         (plan_id, save_profile_id, op, from_state, to_state, game_date_index, game_time_hhmm,
+          load_epoch, timeline_bound, snapshot_payload, source_utterance, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        planRow.id, planRow.save_profile_id, op, fromState, toState, dayIdx, hhmm,
+        epochStr, timelineBound ? 1 : 0, snapshot, sourceUtterance, ts,
+      )
+    } else {
+      this.db.prepare(
+        `INSERT INTO plan_state_history
+         (id, plan_id, save_profile_id, op, from_state, to_state, game_date_index, game_time_hhmm,
+          load_epoch, timeline_bound, snapshot_payload, source_utterance, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        randomUUID(), planRow.id, planRow.save_profile_id, op, fromState, toState, dayIdx, hhmm,
+        epochStr, timelineBound ? 1 : 0, snapshot, sourceUtterance, ts,
+      )
+    }
   }
 
   _checkGoalLink(goalId, scopeKey) {
@@ -398,7 +476,7 @@ export class Store {
     limit = 20,
   } = {}) {
     const scopes = ['global']
-    if (saveProfileId) scopes.push(`save:${saveProfileId}`)
+    if (saveProfileId) scopes.push(`save/${saveProfileId}`)
     const clauses = [`scope_key IN (${scopes.map(() => '?').join(',')})`]
     const params = [...scopes]
 
@@ -451,7 +529,6 @@ export class Store {
     const ts = isoNow(now)
     const initialState = kind === 'goal' ? 'active' : 'pending'
     const dueUtc = trigger?.kind === 'wall_at' ? trigger.due_at_utc : null
-    const cleanTags = [...new Set((tags || []).filter(t => VALID_TAGS.has(t)))]
 
     return this._tx(() => {
       if (kind === 'reminder' && goalId) {
@@ -460,9 +537,9 @@ export class Store {
       const id = randomUUID()
       this.db.prepare(
         `INSERT INTO plans
-         (id, kind, scope, save_profile_id, scope_key, title, original_text, state, version,
+         (id, kind, scope, save_profile_id, scope_key, title, original_text, state, version, source,
           constraints_value, trigger, expires, due_at_utc, goal_id, needs_recheck, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'chat', ?, ?, ?, ?, ?, 0, ?, ?)`,
       ).run(
         id, kind, scope, effectiveSave, scopeKey, cleanTitle,
         (originalText || sourceUtterance || cleanTitle).trim(),
@@ -474,9 +551,7 @@ export class Store {
         goalId || null,
         ts, ts,
       )
-      for (const tag of cleanTags) {
-        this.db.prepare('INSERT OR IGNORE INTO plan_tags (plan_id, tag_code) VALUES (?, ?)').run(id, tag)
-      }
+      this._writePlanTags(id, tags, 1, ts)
       const row = this.db.prepare('SELECT * FROM plans WHERE id = ?').get(id)
       const isGameTimeline = scope === 'save' && (kind === 'goal' || (trigger && trigger.kind !== 'wall_at'))
       this._recordHistory(row, 'create', null, initialState, {
@@ -543,22 +618,21 @@ export class Store {
         this._checkGoalLink(goalId, row.scope_key)
       }
 
+      const nextVersion = row.version + 1
       this.db.prepare(
         `UPDATE plans
-         SET title = ?, state = ?, version = version + 1,
+         SET title = ?, state = ?, version = ?,
              constraints_value = ?, trigger = ?, expires = ?, due_at_utc = ?,
              goal_id = ?, needs_recheck = 0, updated_at = ?
          WHERE id = ?`,
       ).run(
-        nextTitle, nextState, nextConstraints, nextTrigger, nextExpires, nextDueUtc,
+        nextTitle, nextState, nextVersion, nextConstraints, nextTrigger, nextExpires, nextDueUtc,
         nextGoalId, ts, planId,
       )
 
       if (Array.isArray(tags)) {
         this.db.prepare('DELETE FROM plan_tags WHERE plan_id = ?').run(planId)
-        for (const tag of [...new Set(tags.filter(t => VALID_TAGS.has(t)))]) {
-          this.db.prepare('INSERT OR IGNORE INTO plan_tags (plan_id, tag_code) VALUES (?, ?)').run(planId, tag)
-        }
+        this._writePlanTags(planId, tags, nextVersion, ts)
       }
 
       const updated = this.db.prepare('SELECT * FROM plans WHERE id = ?').get(planId)
@@ -601,7 +675,7 @@ export class Store {
              h.game_date_index > ?
              OR (h.game_date_index = ? AND (h.game_time_hhmm IS NULL OR ? IS NULL OR h.game_time_hhmm >= ?))
            )
-         ORDER BY h.id DESC`,
+         ORDER BY h.created_at DESC, h.rowid DESC`,
       ).all(saveProfileId, curEpoch, curDay, curDay, curTime, curTime)
 
       const rolledBackReminders = []
@@ -618,7 +692,7 @@ export class Store {
             this.db.prepare(
               `UPDATE plans SET state = 'pending', version = version + 1, updated_at = ? WHERE id = ?`,
             ).run(ts, h.plan_id)
-            this.db.prepare(`DELETE FROM notices WHERE plan_id = ?`).run(h.plan_id)
+            this.db.prepare('DELETE FROM notices WHERE plan_id = ?').run(h.plan_id)
             const planRow = this.db.prepare('SELECT * FROM plans WHERE id = ?').get(h.plan_id)
             this._recordHistory(planRow, 'rollback_restore', h.current_state, 'pending', {
               gameClock: clock, loadEpoch: curEpoch, timelineBound: true, now,
@@ -631,7 +705,7 @@ export class Store {
         } else if (h.kind === 'goal' && h.to_state === 'completed' && h.current_state === 'completed') {
           handledPlans.add(h.plan_id)
           this.db.prepare(
-            `UPDATE plans SET needs_recheck = 1, updated_at = ? WHERE id = ?`,
+            'UPDATE plans SET needs_recheck = 1, updated_at = ? WHERE id = ?',
           ).run(ts, h.plan_id)
           recheckGoals.push({ plan_id: h.plan_id, title: h.title })
         }
@@ -655,7 +729,7 @@ export class Store {
       }
       const nextState = action === 'restore' ? 'active' : row.state
       this.db.prepare(
-        `UPDATE plans SET state = ?, needs_recheck = 0, version = version + 1, updated_at = ? WHERE id = ?`,
+        'UPDATE plans SET state = ?, needs_recheck = 0, version = version + 1, updated_at = ? WHERE id = ?',
       ).run(nextState, ts, planId)
       const updated = this.db.prepare('SELECT * FROM plans WHERE id = ?').get(planId)
       this._recordHistory(updated, `confirm_rollback_${action}`, row.state, nextState, {
@@ -669,14 +743,13 @@ export class Store {
 
   listPreferences(saveProfileId = null) {
     const scopes = ['global']
-    if (saveProfileId) scopes.push(`save:${saveProfileId}`)
+    if (saveProfileId) scopes.push(`save/${saveProfileId}`)
     const rows = this.db.prepare(
       `SELECT * FROM preferences WHERE state = 'active' AND scope_key IN (${scopes.map(() => '?').join(',')})
        ORDER BY updated_at DESC`,
     ).all(...scopes)
 
     const seenKeys = new Set()
-    // Save-scoped preference overrides global of same key
     const sorted = [...rows].sort((a, b) => (a.scope === 'save' ? -1 : 1) - (b.scope === 'save' ? -1 : 1))
     const items = sorted.map((row) => {
       const effective = !seenKeys.has(row.key)
@@ -707,16 +780,16 @@ export class Store {
       ).get(scopeKey, key)
       if (existing) {
         this.db.prepare(
-          `UPDATE preferences SET value = ?, version = version + 1, updated_at = ? WHERE id = ?`,
+          'UPDATE preferences SET value = ?, version = version + 1, updated_at = ? WHERE id = ?',
         ).run(encoded, ts, existing.id)
         const updated = this.db.prepare('SELECT * FROM preferences WHERE id = ?').get(existing.id)
         return { ...updated, value: parseJson(updated.value, updated.value) }
       }
       const id = randomUUID()
       this.db.prepare(
-        `INSERT INTO preferences (id, scope, save_profile_id, scope_key, key, value, state, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
-      ).run(id, scope, effectiveSave, scopeKey, key, encoded, ts, ts)
+        `INSERT INTO preferences (id, scope, save_profile_id, scope_key, key, value, state, version, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?)`,
+      ).run(id, scope, effectiveSave, scopeKey, key, encoded, ts)
       const created = this.db.prepare('SELECT * FROM preferences WHERE id = ?').get(id)
       return { ...created, value: parseJson(created.value, created.value) }
     })
@@ -754,23 +827,42 @@ export class Store {
     now = new Date(),
   }) {
     const ts = isoNow(now)
+    const scope = saveProfileId ? 'save' : 'global'
+    const scopeKey = scopeKeyFor(scope, saveProfileId)
     return this._tx(() => {
       const existing = this.db.prepare('SELECT * FROM notices WHERE dedupe_key = ?').get(dedupeKey)
       if (existing) return { ...existing }
       const id = randomUUID()
-      this.db.prepare(
-        `INSERT INTO notices
-         (id, kind, dedupe_key, text, state, attempt_version, save_profile_id, epoch,
-          plan_id, plan_version, evidence, valid_until, conditions, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        id, kind, dedupeKey, text, saveProfileId, epoch != null ? String(epoch) : null,
-        planId, planVersion,
-        evidence ? JSON.stringify(evidence) : null,
-        validUntil,
-        conditions ? JSON.stringify(conditions) : null,
-        ts, ts,
-      )
+      if (this._noticesHasScopeAndSeq) {
+        const seq = this._nextNoticeSeq()
+        this.db.prepare(
+          `INSERT INTO notices
+           (id, kind, state, dedupe_key, attempt_version, change_seq, scope, save_profile_id, scope_key,
+            epoch, plan_id, plan_version, evidence, valid_until, conditions, text, created_at, updated_at)
+           VALUES (?, ?, 'queued', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id, kind, dedupeKey, seq, scope, saveProfileId, scopeKey,
+          epoch != null ? String(epoch) : null, planId, planVersion,
+          evidence ? JSON.stringify(evidence) : null,
+          validUntil,
+          conditions ? JSON.stringify(conditions) : null,
+          text, ts, ts,
+        )
+      } else {
+        this.db.prepare(
+          `INSERT INTO notices
+           (id, kind, dedupe_key, text, state, attempt_version, save_profile_id, epoch,
+            plan_id, plan_version, evidence, valid_until, conditions, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id, kind, dedupeKey, text, saveProfileId, epoch != null ? String(epoch) : null,
+          planId, planVersion,
+          evidence ? JSON.stringify(evidence) : null,
+          validUntil,
+          conditions ? JSON.stringify(conditions) : null,
+          ts, ts,
+        )
+      }
       return { ...this.db.prepare('SELECT * FROM notices WHERE id = ?').get(id) }
     })
   }
@@ -835,12 +927,13 @@ export class Store {
   }) {
     const ts = isoNow(now)
     const { dayIdx, hhmm } = clockCoords(gameClock)
+    const timeCol = this._screenshotTimeCol
     return this._tx(() => {
       const id = randomUUID()
       this.db.prepare(
         `INSERT INTO screenshot_frames
          (id, save_profile_id, file_path, frame_hash, byte_size, width, height,
-          load_epoch, game_date_index, game_time_hhmm, location, created_at)
+          load_epoch, game_date_index, game_time_hhmm, location, ${timeCol})
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id, saveProfileId, filePath, frameHash, byteSize, width, height,
@@ -849,7 +942,7 @@ export class Store {
       const old = this.db.prepare(
         `SELECT id, file_path FROM screenshot_frames
          WHERE save_profile_id = ?
-         ORDER BY created_at DESC, rowid DESC
+         ORDER BY ${timeCol} DESC, rowid DESC
          LIMIT -1 OFFSET ?`,
       ).all(saveProfileId, Math.max(1, Number(maxKeep) || 30))
       const evictedPaths = []
@@ -862,12 +955,13 @@ export class Store {
   }
 
   listScreenshots(saveProfileId, limit = 10) {
+    const timeCol = this._screenshotTimeCol
     const rows = saveProfileId
       ? this.db.prepare(
-        `SELECT * FROM screenshot_frames WHERE save_profile_id = ? ORDER BY created_at DESC LIMIT ?`,
+        `SELECT * FROM screenshot_frames WHERE save_profile_id = ? ORDER BY ${timeCol} DESC LIMIT ?`,
       ).all(saveProfileId, limit)
       : this.db.prepare(
-        `SELECT * FROM screenshot_frames ORDER BY created_at DESC LIMIT ?`,
+        `SELECT * FROM screenshot_frames ORDER BY ${timeCol} DESC LIMIT ?`,
       ).all(limit)
     return {
       items: rows.map(r => ({
@@ -888,7 +982,7 @@ export class Store {
     const reminders = this.searchPlans(saveProfileId, { kind: 'reminder', states: ['pending'], limit: 15 }).items
     const preferences = this.listPreferences(saveProfileId).items.filter(p => p.effective)
     const scopes = ['global']
-    if (saveProfileId) scopes.push(`save:${saveProfileId}`)
+    if (saveProfileId) scopes.push(`save/${saveProfileId}`)
     const rechecks = this.db.prepare(
       `SELECT id AS plan_id, title, state FROM plans
        WHERE needs_recheck = 1 AND scope_key IN (${scopes.map(() => '?').join(',')})`,
@@ -929,7 +1023,7 @@ export class Store {
       `SELECT h.*, p.title FROM plan_state_history h
        LEFT JOIN plans p ON p.id = h.plan_id
        WHERE (p.title LIKE ? OR h.source_utterance LIKE ?)
-       ORDER BY h.id DESC LIMIT ?`,
+       ORDER BY h.created_at DESC, h.rowid DESC LIMIT ?`,
     ).all(`%${query}%`, `%${query}%`, limit)
     return { plans, history: histRows.map(r => ({ ...r })) }
   }

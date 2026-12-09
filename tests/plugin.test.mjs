@@ -367,20 +367,27 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
     const fakeAgent = {
       id: 'session-1',
       status: 'idle',
-      meta: { agentPreset: 'stardew-partner' },
+      session: { header: { id: 'session-1', agentPreset: 'stardew-partner' } },
       inject(msg) { injectedMsgs.push(msg) },
       followup(msg) { injectedMsgs.push(msg) },
+    }
+    const otherAgent = {
+      id: 'session-2',
+      status: 'idle',
+      session: { header: { id: 'session-2', agentPreset: 'default' } },
+      inject(msg) { injectedMsgs.push({ other: true, msg }) },
+      followup(msg) { injectedMsgs.push({ other: true, msg }) },
     }
 
     const fakeCtx = {
       agents: {
-        get: id => (id === fakeAgent.id ? fakeAgent : undefined),
-        list: () => [fakeAgent],
+        get: id => (id === fakeAgent.id ? fakeAgent : id === otherAgent.id ? otherAgent : undefined),
+        list: () => [otherAgent, fakeAgent],
         create: async () => fakeAgent,
       },
       tools: {
-        register: (tool) => {
-          registeredTools.push(tool)
+        register: (tool, options) => {
+          registeredTools.push({ tool, options })
           return () => {}
         },
       },
@@ -400,12 +407,17 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
       panel: { enabled: false },
     })
 
-    // 1. All 11 native tools registered
+    // 1. All 11 native tools registered and gated strictly to stardew-partner mode
     assert.equal(registeredTools.length, 11)
-    assert.ok(registeredTools.some(t => t.name === 'stardew_save_goal'))
-    assert.ok(registeredTools.some(t => t.name === 'stardew_create_reminder'))
+    assert.ok(registeredTools.some(t => t.tool.name === 'stardew_save_goal'))
+    assert.ok(registeredTools.some(t => t.tool.name === 'stardew_create_reminder'))
+    for (const entry of registeredTools) {
+      assert.equal(entry.options.when({ agent: fakeAgent }), true)
+      assert.equal(entry.options.when({ agent: otherAgent }), false)
+      assert.equal(entry.options.when({ agent: { id: 's3', session: { header: {} } } }), false)
+    }
 
-    // 2. agent/request injects configured temperature & maxTokens for stardew-partner
+    // 2. agent/request injects configured temperature & maxTokens ONLY for stardew-partner
     const reqHandler = listeners.get('agent/request')[0]
     const seed = { provider: 'zai', model: 'glm-4.5', reasoningEffort: 'low' }
     const patched = await reqHandler({ agent: fakeAgent }, async () => seed)
@@ -415,11 +427,15 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
     assert.equal(patched.temperature, 0.35)
     assert.equal(patched.maxTokens, 600)
 
-    // Non-stardew preset is untouched
-    const otherRes = await reqHandler({ agent: { meta: { agentPreset: 'default' } } }, async () => seed)
+    // Non-stardew preset (default or unset) is completely untouched
+    const otherRes = await reqHandler({ agent: otherAgent }, async () => seed)
     assert.equal(otherRes.temperature, undefined)
+    const unsetRes = await reqHandler({ agent: { id: 's3', session: { header: {} } } }, async () => seed)
+    assert.equal(unsetRes.temperature, undefined)
 
-    // 3. agent/created injects initial brief
+    // 3. agent/created injects initial brief ONLY for stardew-partner, NOT default mode
+    listeners.get('agent/created')[0]({ agent: otherAgent })
+    assert.equal(injectedMsgs.length, 0)
     listeners.get('agent/created')[0]({ agent: fakeAgent })
     assert.equal(injectedMsgs.length, 1)
     assert.match(injectedMsgs[0].content[0].text, /陪玩会话初始化上下文/)
@@ -506,6 +522,140 @@ test('WikiSource parses search and read results with cache', async () => {
     const p1 = await wiki.readPage(s1.items[0].page_ref, { section: '礼物' })
     assert.match(p1.text, /紫水晶/)
     assert.equal(calls, 2)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Full v0.2.0 SQLite DB compatibility and omitted scope inference on live user payloads', async () => {
+  const dir = makeTempDir()
+  try {
+    const dbPath = path.join(dir, 'v020.sqlite3')
+    const raw = new DatabaseSync(dbPath)
+    const scopeCheck = `CHECK (
+      (scope = 'save' AND save_profile_id IS NOT NULL AND scope_key = ('save/' || save_profile_id))
+      OR (scope IN ('global', 'unbound') AND save_profile_id IS NULL AND scope_key = scope)
+    )`
+    raw.exec(`
+      CREATE TABLE save_profiles (
+        id TEXT PRIMARY KEY, directory_name TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
+        source TEXT NOT NULL, updated_at TEXT NOT NULL,
+        last_epoch TEXT, last_game_date_index INTEGER, last_game_time_hhmm INTEGER,
+        player_name TEXT, last_balance INTEGER, last_location TEXT, last_observed_at TEXT
+      );
+      CREATE TABLE preferences (
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK(scope IN ('global','save')),
+        save_profile_id TEXT REFERENCES save_profiles(id), scope_key TEXT NOT NULL,
+        key TEXT NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('active','revoked')),
+        source_message_id TEXT, evidence_quote TEXT,
+        version INTEGER NOT NULL, updated_at TEXT NOT NULL, ${scopeCheck}
+      );
+      CREATE TABLE plans (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('global','save')),
+        save_profile_id TEXT REFERENCES save_profiles(id), scope_key TEXT NOT NULL,
+        title TEXT NOT NULL, original_text TEXT NOT NULL, state TEXT NOT NULL,
+        version INTEGER NOT NULL, source TEXT NOT NULL CHECK(source IN ('chat','ui')),
+        source_message_id TEXT, evidence_quote TEXT,
+        constraints_value TEXT, trigger TEXT, expires TEXT, due_at_utc TEXT,
+        goal_id TEXT REFERENCES plans(id), needs_recheck INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ${scopeCheck}
+      );
+      CREATE TABLE plan_tags (
+        plan_id TEXT NOT NULL REFERENCES plans(id), tag_code TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('ai','user','default')),
+        plan_version INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(plan_id,tag_code)
+      );
+      CREATE TABLE notice_counter (id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL);
+      INSERT INTO notice_counter(id,sequence) VALUES(1,0);
+      CREATE TABLE notices (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('opportunity','reminder')),
+        state TEXT NOT NULL CHECK(state IN ('queued','revoked','delivered','expired')),
+        dedupe_key TEXT NOT NULL UNIQUE, attempt_version INTEGER NOT NULL, change_seq INTEGER NOT NULL UNIQUE,
+        scope TEXT NOT NULL CHECK(scope IN ('global','save')), save_profile_id TEXT REFERENCES save_profiles(id),
+        scope_key TEXT NOT NULL, epoch TEXT, plan_id TEXT REFERENCES plans(id), plan_version INTEGER,
+        goal_version INTEGER, conversation_id TEXT, evidence TEXT, conditions TEXT,
+        text TEXT NOT NULL, valid_until TEXT, delivered_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ${scopeCheck}
+      );
+      CREATE TABLE plan_state_history (
+        id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id),
+        save_profile_id TEXT REFERENCES save_profiles(id),
+        op TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
+        game_date_index INTEGER, game_time_hhmm INTEGER, load_epoch TEXT,
+        timeline_bound INTEGER NOT NULL DEFAULT 0, needs_recheck INTEGER NOT NULL DEFAULT 0,
+        rolled_back INTEGER NOT NULL DEFAULT 0, snapshot_payload TEXT, source_utterance TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE screenshot_frames (
+        id TEXT PRIMARY KEY, save_profile_id TEXT REFERENCES save_profiles(id),
+        load_epoch TEXT, game_date_index INTEGER, game_time_hhmm INTEGER,
+        location TEXT, frame_hash TEXT NOT NULL, file_path TEXT NOT NULL,
+        byte_size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+        captured_at TEXT NOT NULL
+      );
+      INSERT INTO save_profiles (id, directory_name, display_name, source, updated_at, last_game_date_index, last_game_time_hhmm)
+      VALUES ('5732570a-651b-4c73-a195-f3cf6ce646e3', 'Farm_Legacy', 'Farm_Legacy', 'smapi', '2026-12-06T00:00:00Z', 15, 620);
+      PRAGMA user_version = 4;
+    `)
+    raw.close()
+
+    const store = new Store(dbPath)
+    const cm = new ConfigManager({ dataDir: dir })
+    const game = new FakeGame({
+      ident: { status: 'loaded', directory_name: 'Farm_Legacy', epoch: 1, generation: 'ep-legacy-1' },
+      clock: { year: 1, season: 'spring', day: 16, time_hhmm: 620 },
+    })
+    const runtime = new StardewRuntime({
+      configManager: cm,
+      store,
+      game,
+      wiki: new FakeWiki(),
+      screenshotDir: path.join(dir, 'shots'),
+      deliverEvent: async () => true,
+    })
+    const tools = Object.fromEntries(createStardewTools(runtime).map(t => [t.name, t]))
+
+    // 1. Exact user payload #1: create_reminder WITHOUT scope
+    const r1 = JSON.parse(await tools.stardew_create_reminder.execute({
+      day: 16,
+      game_hhmm: '06:50',
+      save_profile_id: '5732570a-651b-4c73-a195-f3cf6ce646e3',
+      season: 'spring',
+      source_utterance: '游戏里30分钟后提醒我去喝水',
+      title: '喝水提醒',
+      trigger_type: 'game_time',
+    }))
+    assert.equal(r1.status, 'ok')
+    assert.equal(r1.reminder.scope, 'save')
+    assert.deepEqual(r1.reminder.trigger, { kind: 'game_at', year: 1, season: 'spring', day: 16, time_hhmm: 650 })
+
+    // 2. Exact user payload #2: set_preference on v0.2.0 preferences table (no created_at)
+    const r2 = JSON.parse(await tools.stardew_set_preference.execute({
+      custom_key: 'reply_speed',
+      key: 'custom',
+      value: '尽量简短直接，优先在10秒内回答',
+    }))
+    assert.equal(r2.status, 'ok')
+    assert.equal(r2.preference.key, 'reply_speed')
+
+    // 3. Exact user payload #3: save_goal on v0.2.0 plans table (source NOT NULL, scope_key save/, plan_tags meta)
+    const r3 = JSON.parse(await tools.stardew_save_goal.execute({
+      op: 'create',
+      scope: 'save',
+      title: '测试写入功能',
+      tags: ['other'],
+    }))
+    assert.equal(r3.status, 'ok')
+    assert.equal(r3.goal.title, '测试写入功能')
+
+    // 4. Advance clock to 06:50 -> pollOnce queues notice (change_seq + scope_key) & stores screenshot (captured_at)
+    game.clock = { year: 1, season: 'spring', day: 16, time_hhmm: 650 }
+    const poll = await runtime.pollOnce()
+    assert.equal(poll.status, 'ok')
+    assert.equal(store.getPlan(r1.reminder.id, '5732570a-651b-4c73-a195-f3cf6ce646e3').state, 'delivered')
+    assert.ok(store.listScreenshots('5732570a-651b-4c73-a195-f3cf6ce646e3', 5).items.length >= 1)
+
+    runtime.dispose()
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
