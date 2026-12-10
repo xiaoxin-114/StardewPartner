@@ -58,7 +58,8 @@ function makeTool({ name, description, parameters, execute }) {
   }
 }
 
-export function createStardewTools(runtime) {
+export function createStardewTools(runtimeOrGetter) {
+  const getRuntime = typeof runtimeOrGetter === 'function' ? runtimeOrGetter : () => runtimeOrGetter
   return [
     makeTool({
       name: 'stardew_get_brief',
@@ -72,7 +73,7 @@ export function createStardewTools(runtime) {
         },
       },
       async execute(args) {
-        return runtime.getBrief(args.save_profile_id || null)
+        return getRuntime().getBrief(args.save_profile_id || null)
       },
     }),
 
@@ -83,7 +84,7 @@ export function createStardewTools(runtime) {
         properties: {},
       },
       async execute() {
-        return runtime.listSaves()
+        return getRuntime().listSaves()
       },
     }),
 
@@ -107,7 +108,7 @@ export function createStardewTools(runtime) {
         const fields = Array.isArray(args.fields) && args.fields.length > 0
           ? args.fields
           : ['balance', 'game_clock', 'location', 'inventory']
-        return runtime.observeGame(fields)
+        return getRuntime().observeGame(fields)
       },
     }),
 
@@ -134,7 +135,7 @@ export function createStardewTools(runtime) {
       },
       async execute(args) {
         if (!args.query) throw new DomainError('invalid_input', '请提供搜索关键词 query。')
-        return runtime.wiki.search(args.query, { language: args.language || null, limit: args.limit || 5 })
+        return getRuntime().wiki.search(args.query, { language: args.language || null, limit: args.limit || 5 })
       },
     }),
 
@@ -156,7 +157,7 @@ export function createStardewTools(runtime) {
       },
       async execute(args) {
         if (!args.page_ref) throw new DomainError('invalid_input', '请提供官方 Wiki 页面地址 page_ref。')
-        return runtime.wiki.readPage(args.page_ref, { section: args.section || null })
+        return getRuntime().wiki.readPage(args.page_ref, { section: args.section || null })
       },
     }),
 
@@ -212,7 +213,7 @@ export function createStardewTools(runtime) {
         required: ['op'],
       },
       async execute(args) {
-        return runtime.handleSaveGoal(args)
+        return getRuntime().handleSaveGoal(args)
       },
     }),
 
@@ -284,7 +285,7 @@ export function createStardewTools(runtime) {
         required: ['title', 'trigger_type'],
       },
       async execute(args) {
-        return runtime.handleCreateReminder(args)
+        return getRuntime().handleCreateReminder(args)
       },
     }),
 
@@ -316,7 +317,7 @@ export function createStardewTools(runtime) {
         required: ['reminder_id', 'op'],
       },
       async execute(args) {
-        return runtime.handleUpdateReminder(args)
+        return getRuntime().handleUpdateReminder(args)
       },
     }),
 
@@ -356,7 +357,7 @@ export function createStardewTools(runtime) {
         required: ['key'],
       },
       async execute(args) {
-        return runtime.handleSetPreference(args)
+        return getRuntime().handleSetPreference(args)
       },
     }),
 
@@ -378,7 +379,7 @@ export function createStardewTools(runtime) {
         required: ['op'],
       },
       async execute(args) {
-        return runtime.controlQuiet(args.op, args.duration_minutes ?? null)
+        return getRuntime().controlQuiet(args.op, args.duration_minutes ?? null)
       },
     }),
 
@@ -404,7 +405,7 @@ export function createStardewTools(runtime) {
       },
       async execute(args) {
         if (!args.query) throw new DomainError('invalid_input', '请提供检索关键词 query。')
-        return runtime.historySearch(args.query, { limit: args.limit || 8, saveProfileId: args.save_profile_id || null })
+        return getRuntime().historySearch(args.query, { limit: args.limit || 8, saveProfileId: args.save_profile_id || null })
       },
     }),
   ]

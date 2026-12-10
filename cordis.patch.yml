@@ -2,10 +2,15 @@
 # 仅新增独立的 `stardew-partner` 对话模式（陪玩专用），不改动 DSH 默认模式、默认系统提示词与其他模式配置。
 
 - insert:
+    - id: stardew-partner-plugin
+      name: './src/index.mjs'
+
     - id: preset-stardew-partner
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: stardew-partner
+        name: 星露谷陪玩
+        description: 《星露谷物语》实时游戏观察、目标提醒、Wiki 查证与 SL 回滚陪玩模式
         order: 90
         plugins:
           - id: persona
@@ -27,6 +32,8 @@
                 3. 玩家托付一次性提醒（如“明天叫我收菜”“秋13提醒我给阿比盖尔送礼”“攒够四千告诉我”），立即调用 `stardew_create_reminder`（必传 `title`、`scope`、`trigger_type`，只传本次触发所需字段，未用字段直接省略，切勿填 `0`、`'null'` 或自编 `goal_id`）；若缺少关键时间或金额条件，先简短反问一句确认后再写。
                 4. 玩家说“安静一会 / 别插话 / 可以说话了”，立即调用 `stardew_control`。
                 5. 收到工具成功回执后再向玩家确认已记住；写入前若未进游戏，先确认目标存档或使用 `global`。
+          - id: stardew-tools
+            name: './src/preset.mjs'
           - id: compaction
             name: cordis:group
             group: true
@@ -44,6 +51,3 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-
-    - id: stardew-partner-plugin
-      name: './src/index.mjs'

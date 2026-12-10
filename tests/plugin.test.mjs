@@ -9,6 +9,8 @@ import { StardewRuntime } from '../src/companion-loop.mjs'
 import { ConfigManager } from '../src/config.mjs'
 import { SmapiIdentity, extractScreenshotPng } from '../src/game-source.mjs'
 import { apply as applyPlugin } from '../src/index.mjs'
+import { apply as applyPresetPlugin } from '../src/preset.mjs'
+import { getActiveRuntime } from '../src/runtime-registry.mjs'
 import { startStatusPanel } from '../src/status-panel.mjs'
 import { Store } from '../src/store.mjs'
 import { createStardewTools } from '../src/tools.mjs'
@@ -368,26 +370,42 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
       id: 'session-1',
       status: 'idle',
       session: { header: { id: 'session-1', agentPreset: 'stardew-partner' } },
-      inject(msg) { injectedMsgs.push(msg) },
-      followup(msg) { injectedMsgs.push(msg) },
+      inject(msg) { injectedMsgs.push({ id: 'session-1', msg }) },
+      followup(msg) { injectedMsgs.push({ id: 'session-1', msg }) },
     }
     const otherAgent = {
       id: 'session-2',
       status: 'idle',
-      session: { header: { id: 'session-2', agentPreset: 'default' } },
-      inject(msg) { injectedMsgs.push({ other: true, msg }) },
-      followup(msg) { injectedMsgs.push({ other: true, msg }) },
+      session: { header: { id: 'session-2', agentPreset: 'standard' } },
+      inject(msg) { injectedMsgs.push({ id: 'session-2', msg }) },
+      followup(msg) { injectedMsgs.push({ id: 'session-2', msg }) },
     }
+    // Simulates DSH Desktop blank chat created as standard, then switched to stardew-partner via dropdown!
+    const switchedAgent = {
+      id: 'session-3',
+      status: 'idle',
+      session: { header: { id: 'session-3', agentPreset: 'standard' } },
+      inject(msg) { injectedMsgs.push({ id: 'session-3', msg }) },
+      followup(msg) { injectedMsgs.push({ id: 'session-3', msg }) },
+    }
+    const presetMap = new Map([
+      [fakeAgent.session, 'stardew-partner'],
+      [otherAgent.session, 'standard'],
+      [switchedAgent.session, 'standard'],
+    ])
 
     const fakeCtx = {
       agents: {
-        get: id => (id === fakeAgent.id ? fakeAgent : id === otherAgent.id ? otherAgent : undefined),
-        list: () => [otherAgent, fakeAgent],
+        get: id => [fakeAgent, otherAgent, switchedAgent].find(a => a.id === id),
+        list: () => [otherAgent, fakeAgent, switchedAgent],
         create: async () => fakeAgent,
       },
+      agentPresets: {
+        presetForSession: session => presetMap.get(session) ?? null,
+      },
       tools: {
-        register: (tool, options) => {
-          registeredTools.push({ tool, options })
+        register: (tool) => {
+          registeredTools.push(tool)
           return () => {}
         },
       },
@@ -406,16 +424,15 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
       chat: { temperature: 0.35, maxTokens: 600 },
       panel: { enabled: false },
     })
+    applyPresetPlugin(fakeCtx)
 
-    // 1. All 11 native tools registered and gated strictly to stardew-partner mode
+    // 1. All 11 native tools registered cleanly inside preset-scoped plugin and execute against shared runtime
     assert.equal(registeredTools.length, 11)
-    assert.ok(registeredTools.some(t => t.tool.name === 'stardew_save_goal'))
-    assert.ok(registeredTools.some(t => t.tool.name === 'stardew_create_reminder'))
-    for (const entry of registeredTools) {
-      assert.equal(entry.options.when({ agent: fakeAgent }), true)
-      assert.equal(entry.options.when({ agent: otherAgent }), false)
-      assert.equal(entry.options.when({ agent: { id: 's3', session: { header: {} } } }), false)
-    }
+    assert.ok(registeredTools.some(t => t.name === 'stardew_save_goal'))
+    assert.ok(registeredTools.some(t => t.name === 'stardew_create_reminder'))
+    const briefTool = registeredTools.find(t => t.name === 'stardew_get_brief')
+    const briefOut = JSON.parse(await briefTool.execute({}))
+    assert.equal(briefOut.game_status, 'unknown')
 
     // 2. agent/request injects configured temperature & maxTokens ONLY for stardew-partner
     const reqHandler = listeners.get('agent/request')[0]
@@ -427,18 +444,23 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
     assert.equal(patched.temperature, 0.35)
     assert.equal(patched.maxTokens, 600)
 
-    // Non-stardew preset (default or unset) is completely untouched
+    // Non-stardew preset (standard or unset) is completely untouched
     const otherRes = await reqHandler({ agent: otherAgent }, async () => seed)
     assert.equal(otherRes.temperature, undefined)
-    const unsetRes = await reqHandler({ agent: { id: 's3', session: { header: {} } } }, async () => seed)
+    const unsetRes = await reqHandler({ agent: { id: 's4', session: { header: {} } } }, async () => seed)
     assert.equal(unsetRes.temperature, undefined)
 
-    // 3. agent/created injects initial brief ONLY for stardew-partner, NOT default mode
+    // 3. Blank session switched via dropdown (agent-preset/selected) binds immediately & gets temperature + brief
+    presetMap.set(switchedAgent.session, 'stardew-partner')
+    listeners.get('agent-preset/selected')[0]('session-3', 'stardew-partner')
+    assert.equal(getActiveRuntime().activeSessionId, 'session-3')
+    assert.ok(injectedMsgs.some(m => m.id === 'session-3' && /陪玩会话初始化上下文/.test(m.msg.content[0].text)))
+    const switchedPatched = await reqHandler({ agent: switchedAgent }, async () => seed)
+    assert.equal(switchedPatched.temperature, 0.35)
+
+    // Default standard agent never receives brief
     listeners.get('agent/created')[0]({ agent: otherAgent })
-    assert.equal(injectedMsgs.length, 0)
-    listeners.get('agent/created')[0]({ agent: fakeAgent })
-    assert.equal(injectedMsgs.length, 1)
-    assert.match(injectedMsgs[0].content[0].text, /陪玩会话初始化上下文/)
+    assert.equal(injectedMsgs.some(m => m.id === 'session-2'), false)
 
     // 4. Status/config panel live hot-reload verification
     const cm = new ConfigManager({ dataDir: dir })
