@@ -1,6 +1,6 @@
 {
   "name": "dsh-stardew-partner",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "DeepSeek Harness (dsh) plugin for Stardew Valley companion: StarDojo observation, SQLite memory & SL rollback, Wiki search, live temperature control, and status/config dashboard.",
   "type": "module",
   "main": "./src/index.mjs",

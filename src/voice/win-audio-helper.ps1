@@ -142,6 +142,7 @@ public static class StardewWinHelper
     }
 
     private static readonly ConcurrentQueue<byte[]> AudioQueue = new ConcurrentQueue<byte[]>();
+    private static readonly ConcurrentQueue<IntPtr> ReuseQueue = new ConcurrentQueue<IntPtr>();
     private static WaveInProc _waveCallback;
 
     public static void Run(string hotkeyName, string gamepadName, bool captureAudio)
@@ -168,19 +169,19 @@ public static class StardewWinHelper
                     cbSize = 0
                 };
                 int chunkBytes = 3200; // 100ms @ 16kHz 16-bit mono
-                int bufCount = 4;
+                int bufCount = 6;
                 _waveCallback = (hwi, uMsg, dwInst, p1, p2) =>
                 {
                     if (uMsg == WIM_DATA && p1 != IntPtr.Zero)
                     {
-                        WAVEHDR h = Marshal.PtrToStructure<WAVEHDR>(p1);
+                        WAVEHDR h = (WAVEHDR)Marshal.PtrToStructure(p1, typeof(WAVEHDR));
                         if (h.dwBytesRecorded > 0)
                         {
                             byte[] copy = new byte[h.dwBytesRecorded];
                             Marshal.Copy(h.lpData, copy, 0, (int)h.dwBytesRecorded);
                             if (AudioQueue.Count < 60) AudioQueue.Enqueue(copy);
                         }
-                        waveInAddBuffer(hwi, p1, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+                        ReuseQueue.Enqueue(p1);
                     }
                 };
                 uint rc = waveInOpen(out hWaveIn, WAVE_MAPPER, ref fmt, _waveCallback, IntPtr.Zero, CALLBACK_FUNCTION);
@@ -245,6 +246,12 @@ public static class StardewWinHelper
                         Console.Out.WriteLine("{\"type\":\"ptt\",\"source\":\"gamepad\",\"pressed\":" + (padDown ? "true" : "false") + "}");
                         Console.Out.Flush();
                     }
+                }
+                IntPtr reusePtr;
+                uint reuseHdrSize = (uint)Marshal.SizeOf(typeof(WAVEHDR));
+                while (hWaveIn != IntPtr.Zero && ReuseQueue.TryDequeue(out reusePtr))
+                {
+                    waveInAddBuffer(hWaveIn, reusePtr, reuseHdrSize);
                 }
                 byte[] pcm;
                 while (AudioQueue.TryDequeue(out pcm))

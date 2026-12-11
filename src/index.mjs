@@ -23,10 +23,24 @@ export const name = 'stardew-partner'
 export const inject = ['agents']
 export const STARDEW_PRESET_ID = 'stardew-partner'
 
+/**
+ * Safely read an optional Cordis service (`agentPresets`, `llm`, etc.) without
+ * triggering Cordis's strict `cannot get property "..." without inject` Proxy error,
+ * while remaining compatible with plain-object unit test contexts.
+ */
+function getOptionalService(ctx, serviceName) {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    return ctx.get(serviceName)
+  }
+  return ctx[serviceName]
+}
+
 export function getAgentPreset(agent, ctx = null) {
-  if (agent?.session && ctx?.agentPresets && typeof ctx.agentPresets.presetForSession === 'function') {
+  const agentPresets = getOptionalService(ctx, 'agentPresets')
+  if (agent?.session && agentPresets && typeof agentPresets.presetForSession === 'function') {
     try {
-      const livePreset = ctx.agentPresets.presetForSession(agent.session)
+      const livePreset = agentPresets.presetForSession(agent.session)
       if (livePreset) return livePreset
     } catch {
       // fall back to static session header/meta below
@@ -52,7 +66,8 @@ function parseProviderModel(spec) {
 }
 
 async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverride = '', { maxTokens = 160 } = {}) {
-  if (!ctx.llm || typeof ctx.llm.stream !== 'function') return ''
+  const llm = getOptionalService(ctx, 'llm')
+  if (!llm || typeof llm.stream !== 'function') return ''
   const route = parseProviderModel(modelOverride) || parseProviderModel(runtime.lastObservedModel)
   if (!route) return ''
 
@@ -60,7 +75,7 @@ async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverrid
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 10000)
   try {
-    const stream = ctx.llm.stream({
+    const stream = llm.stream({
       provider: route.provider,
       model: route.model,
       system: systemPrompt,

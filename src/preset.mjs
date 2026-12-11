@@ -23,8 +23,9 @@ export function apply(ctx) {
   }
 
   const saveImageAttachment = async (input) => {
-    if (ctx.attachments && typeof ctx.attachments.saveImage === 'function') {
-      return ctx.attachments.saveImage(input)
+    const attachments = typeof ctx.get === 'function' ? ctx.get('attachments') : ctx.attachments
+    if (attachments && typeof attachments.saveImage === 'function') {
+      return attachments.saveImage(input)
     }
     return null
   }

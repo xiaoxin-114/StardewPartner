@@ -363,9 +363,10 @@ test('Host plugin wires agent/assistant-stream to TTS & MemoryExtractor and gate
       inject() {},
       followup() {},
     }
-    const ctx = {
+    const services = {
       agents: { get: () => agent, list: () => [agent], create: async () => agent },
       agentPresets: { presetForSession: () => 'stardew-partner' },
+      llm: { async *stream() { yield { type: 'text-delta', index: 0, text: '{"preferences":[]}' } } },
       tools: {
         register: (tool, opts) => {
           registered.push({ tool, opts })
@@ -378,23 +379,44 @@ test('Host plugin wires agent/assistant-stream to TTS & MemoryExtractor and gate
           return () => { promptVars.delete(name) }
         },
       },
-      on(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, [])
-        listeners.get(ev).push(fn)
-      },
-      effect(fn) {
-        const d = fn()
-        if (typeof d === 'function') teardowns.push(d)
+      attachments: {
+        saveImage: async input => ({ id: 'att-proxy-1', mediaType: input.mediaType }),
       },
     }
+    const makeStrictCordisCtx = (allowedInjects) => {
+      const allowed = new Set(['on', 'effect', 'get', ...allowedInjects])
+      const base = {
+        get: name => services[name],
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, [])
+          listeners.get(ev).push(fn)
+        },
+        effect(fn) {
+          const d = fn()
+          if (typeof d === 'function') teardowns.push(d)
+        },
+      }
+      return new Proxy(base, {
+        get(target, prop) {
+          if (typeof prop === 'symbol' || prop in target) return target[prop]
+          if (!allowed.has(prop)) {
+            throw new Error(`cannot get property "${String(prop)}" without inject`)
+          }
+          return services[prop]
+        },
+      })
+    }
 
-    applyPlugin(ctx, {
+    const hostCtx = makeStrictCordisCtx(['agents'])
+    const presetCtx = makeStrictCordisCtx(['tools', 'systemPrompt'])
+
+    applyPlugin(hostCtx, {
       dataDir: dir,
       chat: { personaStyle: 'banter', extraPersona: '叫我老王' },
       panel: { enabled: false },
       vision: { enabled: false },
     })
-    applyPresetPlugin(ctx)
+    applyPresetPlugin(presetCtx)
 
     // 11 core tools + 2 conditional vision tools
     assert.equal(registered.length, 13)
