@@ -5,12 +5,13 @@
  * (including blank sessions switched via the UI mode selector) and hidden from all other modes.
  */
 
+import { buildPersonaAddon } from './config.mjs'
 import { DomainError } from './domain.mjs'
 import { getActiveRuntime } from './runtime-registry.mjs'
-import { createStardewTools } from './tools.mjs'
+import { createStardewTools, createStardewVisionTools } from './tools.mjs'
 
 export const name = 'stardew-partner-tools'
-export const inject = ['tools']
+export const inject = ['tools', 'systemPrompt']
 
 export function apply(ctx) {
   const resolveRuntime = () => {
@@ -21,9 +22,31 @@ export function apply(ctx) {
     return rt
   }
 
-  const tools = createStardewTools(resolveRuntime)
+  const saveImageAttachment = async (input) => {
+    if (ctx.attachments && typeof ctx.attachments.saveImage === 'function') {
+      return ctx.attachments.saveImage(input)
+    }
+    return null
+  }
+
+  const coreTools = createStardewTools(resolveRuntime)
+  const visionTools = createStardewVisionTools(resolveRuntime, { saveImageAttachment })
+
   ctx.effect(() => {
-    const disposers = tools.map(tool => ctx.tools.register(tool))
+    const disposers = [
+      ...coreTools.map(tool => ctx.tools.register(tool)),
+      ...visionTools.map(tool => ctx.tools.register(tool, {
+        when: () => Boolean(getActiveRuntime()?.configManager?.get()?.vision?.enabled),
+      })),
+    ]
+    if (ctx.systemPrompt && typeof ctx.systemPrompt.variable === 'function') {
+      disposers.push(
+        ctx.systemPrompt.variable('stardew_persona_addon', () => {
+          const chatCfg = getActiveRuntime()?.configManager?.get()?.chat || {}
+          return buildPersonaAddon(chatCfg)
+        }),
+      )
+    }
     return () => {
       for (const dispose of disposers) {
         try { dispose?.() } catch { /* ignore */ }

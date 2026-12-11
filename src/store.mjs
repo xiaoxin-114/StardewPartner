@@ -971,6 +971,14 @@ export class Store {
     }
   }
 
+  getScreenshotFrame(frameId, saveProfileId = null) {
+    if (!frameId) return null
+    const row = saveProfileId
+      ? this.db.prepare('SELECT * FROM screenshot_frames WHERE id = ? AND save_profile_id = ?').get(frameId, saveProfileId)
+      : this.db.prepare('SELECT * FROM screenshot_frames WHERE id = ?').get(frameId)
+    return row ? { ...row } : null
+  }
+
   // ---- Brief & History ----
 
   companionBrief(saveProfileId = null) {

@@ -411,4 +411,95 @@ export function createStardewTools(runtimeOrGetter) {
   ]
 }
 
+/**
+ * Vision screenshot tools exposed ONLY when `config.vision.enabled` is true.
+ * Uses DSH's `ctx.attachments.saveImage` when available to emit real `image` ContentBlocks.
+ */
+export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment = null } = {}) {
+  const getRuntime = typeof runtimeOrGetter === 'function' ? runtimeOrGetter : () => runtimeOrGetter
+  return [
+    makeTool({
+      name: 'stardew_list_screenshots',
+      description: '列出当前存档最近缓存的游戏画面截图索引（含 screenshot_id、游戏时间与地点），供 stardew_get_screenshot 回看。',
+      parameters: {
+        properties: {
+          limit: {
+            type: 'integer',
+            description: '可选：返回条数（1~20，默认 8）。',
+          },
+          save_profile_id: {
+            type: 'string',
+            description: '可选：指定存档 ID。',
+          },
+        },
+      },
+      async execute(args) {
+        return getRuntime().listScreenshots({ limit: args.limit || 8, saveProfileId: args.save_profile_id || null })
+      },
+    }),
+
+    {
+      name: 'stardew_get_screenshot',
+      description: '获取当前游戏实时画面截图（target="current"）或按 screenshot_id 读取历史缓存截图，以图片形式交给视觉模型查看布局/箱子/菜单。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          target: {
+            type: 'string',
+            description: '填 "current" 获取实时画面截图，或填 stardew_list_screenshots 返回的 screenshot_id。',
+          },
+          save_profile_id: {
+            type: 'string',
+            description: '可选：指定存档 ID。',
+          },
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render(_args, value) {
+          try {
+            const parsed = JSON.parse(String(value))
+            if (parsed?.attachment) {
+              const { attachment, ...meta } = parsed
+              return [
+                { type: 'text', text: JSON.stringify(meta) },
+                { type: 'image', attachment },
+              ]
+            }
+          } catch {
+            // plain text fallback
+          }
+          return [{ type: 'text', text: String(value) }]
+        },
+      },
+      async execute(rawArgs) {
+        const args = sanitizeToolArgs(rawArgs)
+        try {
+          const shot = await getRuntime().getScreenshot({
+            target: args.target || 'current',
+            saveProfileId: args.save_profile_id || null,
+          })
+          const { pngBuffer, name, ...meta } = shot
+          if (typeof saveImageAttachment === 'function' && pngBuffer) {
+            const attachment = await saveImageAttachment({
+              data: new Uint8Array(pngBuffer),
+              mediaType: 'image/png',
+              name,
+            })
+            return JSON.stringify({ ...meta, attachment })
+          }
+          return JSON.stringify({ ...meta, image_attached: false, note: '当前宿主未提供附件存储，仅返回截图元数据。' })
+        } catch (err) {
+          return JSON.stringify({
+            status: 'error',
+            code: err?.code || 'unavailable',
+            message: err?.message || '获取游戏截图失败',
+          })
+        }
+      },
+    },
+  ]
+}
+
 export { buildNormalizedReminderSchedule, formatClock, formatDateIndex }

@@ -1,10 +1,10 @@
 /**
- * Host-level DeepSeek Harness (`dsh`) Cordis plugin for StardewPartner.
- * Owns the shared SQLite store, StarDojo observer loop, status/config HTTP panel,
- * and `stardew-partner`-scoped temperature injection & proactive delivery.
- *
- * Preset-scoped tools are registered in `src/preset.mjs` inside `preset-stardew-partner.config.plugins`
- * so Cordis natively scopes all 11 Stardew tools strictly to `stardew-partner` sessions.
+ * Host-level DeepSeek Harness (`dsh`) Cordis plugin for StardewPartner (Phase 2).
+ * Owns:
+ *   - Shared SQLite store, StarDojo observer loop, status/config HTTP panel
+ *   - `stardew-partner`-scoped temperature/maxTokens injection
+ *   - Host-native voice controller (Wake Word + Global Keyboard/Gamepad PTT + Follow-up + TTS playback)
+ *   - Asynchronous background memory extractor for implicit preferences
  */
 
 import path from 'node:path'
@@ -12,9 +12,11 @@ import path from 'node:path'
 import { StardewRuntime, makeBridgeUserMessage } from './companion-loop.mjs'
 import { ConfigManager } from './config.mjs'
 import { GameSource } from './game-source.mjs'
+import { MemoryExtractor } from './memory-extractor.mjs'
 import { clearActiveRuntime, setActiveRuntime } from './runtime-registry.mjs'
 import { startStatusPanel } from './status-panel.mjs'
 import { Store } from './store.mjs'
+import { VoiceController } from './voice/voice-controller.mjs'
 import { WikiSource } from './wiki-source.mjs'
 
 export const name = 'stardew-partner'
@@ -49,52 +51,65 @@ function parseProviderModel(spec) {
   return { provider: spec.slice(0, idx).trim(), model: spec.slice(idx + 1).trim() }
 }
 
-async function runLlmJudge(ctx, runtime, candidate, judgePrompt) {
-  if (!ctx.llm || typeof ctx.llm.stream !== 'function') return false
-  const cfg = runtime.configManager.get()
-  const route = parseProviderModel(cfg.proactive.judgeModel) || parseProviderModel(runtime.lastObservedModel)
-  if (!route) return false
+async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverride = '', { maxTokens = 160 } = {}) {
+  if (!ctx.llm || typeof ctx.llm.stream !== 'function') return ''
+  const route = parseProviderModel(modelOverride) || parseProviderModel(runtime.lastObservedModel)
+  if (!route) return ''
 
   let text = ''
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 8000)
+  const timer = setTimeout(() => controller.abort(), 10000)
   try {
     const stream = ctx.llm.stream({
       provider: route.provider,
       model: route.model,
-      system: judgePrompt,
+      system: systemPrompt,
       messages: [
         {
           role: 'user',
-          content: [{ type: 'text', text: JSON.stringify(candidate) }],
+          content: [{ type: 'text', text: userText }],
         },
       ],
       temperature: 0,
-      maxTokens: 64,
+      maxTokens,
       signal: controller.signal,
     })
     for await (const chunk of stream) {
-      if (chunk?.type === 'text-delta' && typeof chunk.delta === 'string') {
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+        text += chunk.text
+      } else if (chunk?.type === 'text-delta' && typeof chunk.delta === 'string') {
         text += chunk.delta
       } else if (chunk?.type === 'text' && typeof chunk.text === 'string') {
         text += chunk.text
       }
     }
-  } catch {
-    return false
   } finally {
     clearTimeout(timer)
   }
+  return text.trim()
+}
 
-  const trimmed = text.trim()
-  const match = /\{[\s\S]*\}/.exec(trimmed)
-  if (!match) return false
+async function runLlmJudge(ctx, runtime, candidate, judgePrompt) {
+  const cfg = runtime.configManager.get()
   try {
-    const parsed = JSON.parse(match[0])
-    return parsed?.should_start === true
+    const raw = await runHostLlmText(
+      ctx, runtime, judgePrompt, JSON.stringify(candidate), cfg.proactive.judgeModel, { maxTokens: 64 },
+    )
+    const match = /\{[\s\S]*\}/.exec(raw)
+    if (!match) return false
+    return JSON.parse(match[0])?.should_start === true
   } catch {
     return false
   }
+}
+
+function extractUserText(message) {
+  if (!message || !Array.isArray(message.content)) return ''
+  return message.content
+    .filter(b => b?.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text)
+    .join('\n')
+    .trim()
 }
 
 export function apply(ctx, pluginConfig = {}) {
@@ -117,6 +132,8 @@ export function apply(ctx, pluginConfig = {}) {
   const stardewSessionIds = new Set()
   const briefedAgents = new Set()
   const pluginMessageIds = new Set()
+  const lastUserTextByAgent = new Map()
+  const streamBuffers = new Map() // key `${agentId}:${attemptId}` -> { text, hasToolCall }
 
   function isTrackedStardew(agent) {
     if (!agent) return false
@@ -143,6 +160,18 @@ export function apply(ctx, pluginConfig = {}) {
     return null
   }
 
+  async function ensureStardewAgent() {
+    const existing = resolveLiveAgent()
+    if (existing) return existing
+    try {
+      const created = await ctx.agents.create({ meta: { agentPreset: STARDEW_PRESET_ID } })
+      if (created) bindStardewAgent(created)
+      return created
+    } catch {
+      return null
+    }
+  }
+
   const runtime = new StardewRuntime({
     configManager,
     store,
@@ -164,6 +193,29 @@ export function apply(ctx, pluginConfig = {}) {
       return true
     },
   })
+
+  // Phase 2: Async background preference extractor
+  const memoryExtractor = new MemoryExtractor({
+    configManager,
+    runtime,
+    llmRunner: (sys, user, modelOverride) =>
+      runHostLlmText(ctx, runtime, sys, user, modelOverride, { maxTokens: 160 }),
+  })
+  runtime.memoryExtractor = memoryExtractor
+
+  // Phase 2: Host-native Voice Controller (Wake Word + Global Keyboard/Gamepad PTT + Follow-up + TTS)
+  const voiceController = new VoiceController({
+    configManager,
+    onUserUtterance: async (text) => {
+      const agent = await ensureStardewAgent()
+      if (!agent) return
+      const msg = makeBridgeUserMessage(text)
+      lastUserTextByAgent.set(String(agent.id), text)
+      runtime.lastUserActivityMs = Date.now()
+      agent.followup(msg)
+    },
+  })
+  runtime.voiceController = voiceController
 
   setActiveRuntime(runtime)
 
@@ -213,6 +265,42 @@ export function apply(ctx, pluginConfig = {}) {
     return patched
   })
 
+  // Capture final assistant replies on `stardew-partner` sessions for TTS playback & async memory extraction.
+  ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    if (!isTrackedStardew(agent) || !frame) return
+    const key = `${agent.id}:${frame.attemptId}`
+    if (frame.type === 'start') {
+      streamBuffers.set(key, { text: '', hasToolCall: false })
+      return
+    }
+    if (frame.type === 'chunk') {
+      const buf = streamBuffers.get(key) || { text: '', hasToolCall: false }
+      const ch = frame.chunk
+      if (ch?.type === 'text-delta' && typeof ch.text === 'string') {
+        buf.text += ch.text
+      } else if (ch?.type === 'tool-call-delta') {
+        buf.hasToolCall = true
+      } else if (ch?.type === 'block-end' && ch.block?.type === 'tool-call') {
+        buf.hasToolCall = true
+      }
+      streamBuffers.set(key, buf)
+      return
+    }
+    if (frame.type === 'end') {
+      const buf = streamBuffers.get(key)
+      streamBuffers.delete(key)
+      const finalText = (buf?.text || '').trim()
+      // Only speak & extract on final user-facing text steps (skip intermediate tool-call-only steps)
+      if (finalText && !buf?.hasToolCall) {
+        void voiceController.speakReply(finalText, { openFollowUp: true })
+        const lastUser = lastUserTextByAgent.get(String(agent.id)) || ''
+        if (lastUser) {
+          memoryExtractor.enqueue(lastUser, finalText)
+        }
+      }
+    }
+  })
+
   // Track preset switches on blank sessions (e.g. DSH Desktop dropdown switching standard -> stardew-partner).
   ctx.on('agent-preset/selected', (sessionId, presetId) => {
     const sid = String(sessionId)
@@ -258,6 +346,8 @@ export function apply(ctx, pluginConfig = {}) {
     runtime.activeSessionId = String(agent.id)
     if (message?.id && !pluginMessageIds.has(message.id) && message?.source?.kind === 'user') {
       runtime.lastUserActivityMs = Date.now()
+      const text = extractUserText(message)
+      if (text) lastUserTextByAgent.set(String(agent.id), text)
     }
   })
 
@@ -265,6 +355,7 @@ export function apply(ctx, pluginConfig = {}) {
     const sid = String(agent.id)
     stardewSessionIds.delete(sid)
     briefedAgents.delete(sid)
+    lastUserTextByAgent.delete(sid)
     if (String(activeAgentId) === sid) {
       activeAgentId = null
       runtime.activeSessionId = null
@@ -272,18 +363,19 @@ export function apply(ctx, pluginConfig = {}) {
     }
   })
 
-  // Background observer loop + optional status/config HTTP panel + optional standalone auto-session.
+  // Background observer loop + voice controller + optional status/config HTTP panel.
   ctx.effect(() => {
     let disposed = false
     let pollTimer = null
     let panelHandle = null
 
-    // Pick up any already-active stardew-partner agent if plugin hot-reloaded.
     for (const agent of ctx.agents.list()) {
       if (isTrackedStardew(agent)) {
         bindStardewAgent(agent)
       }
     }
+
+    voiceController.start()
 
     const scheduleNextPoll = () => {
       if (disposed) return

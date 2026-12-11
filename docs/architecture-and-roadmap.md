@@ -1,73 +1,72 @@
 # 星露谷陪玩助手（`dsh-stardew-partner`）架构方案与演进路线
 
-> 演进定稿于 2026-12-09：收拢为 **纯 Node.js 24+ 标准 DeepSeek Harness（`dsh`）Cordis 插件包**（单进程、零 Python 运行时、零外部 npm 依赖、零双份模型配置），原生承载《星露谷物语》StarDojo 观察、SQLite 记忆与 SL 时间线回滚、官方 Wiki 查证、实时 `temperature` 对话控制与轻量状态配置面板，并为二期无页面免点击语音（特定词唤醒 + 手柄/键盘按住说双兜底）做好完整结构预留。
+> 二期已落地于 2026-12-11：纯 Node.js 24+ 标准 DeepSeek Harness（`dsh`）单进程 Cordis 插件包（零 Python、零外部 npm 依赖、零 C++ 原生编译），完整覆盖一期记忆/SL 回滚/游戏观察与二期免点击本机语音、多模态截图工具、异步旁路记忆提炼及 Mod 事件推送接口。
 
 ---
 
-## 一、总体架构（纯 DSH 插件单进程）
+## 一、总体架构（Host + Preset 双作用域单进程插件）
 
 ```text
 +-----------------------------------------------------------------------+
-|  DeepSeek Harness (`dsh web --patch ./cordis.patch.yml` / bundle)     |
-|  - 对话 UI / 历史压缩 / KV Prefix Cache / 多模型管理 (Settings->Models)|
-|  - 自定义 `stardew-partner` Preset（静态口语人设，移除代码/终端工具）  |
+|  DeepSeek Harness（DSH 桌面版 / `dsh web`）                           |
+|  - 多模式严格隔离：不改动 DSH 默认模式与其他模式                      |
+|  - 独立 `stardew-partner` Preset（静态口语人设 + 压缩 + 11+2 作用域工具）|
 |                                                                       |
-|  [dsh-stardew-partner 插件 (src/index.mjs)]                           |
-|   ├── 原生工具 (`src/tools.mjs` -> `ctx.tools.register`)              |
-|   │     stardew_get_brief / list_saves / observe_game / wiki_*        |
-|   │     save_goal / create_reminder / update_reminder / set_preference|
-|   │     control / history_search                                      |
-|   ├── 采样钩子 (`agent/request` waterfall)                            |
-|   │     实时向每轮 `stardew-partner` 对话注入 `temperature`/`maxTokens`|
+|  [Host 插件: src/index.mjs]                                           |
+|   ├── 统一热重载配置 (`src/config.mjs` -> config.json)                |
+|   ├── 采样钩子 (`agent/request` -> 仅 stardew-partner 注入 temperature)|
 |   ├── 后台陪伴循环 (`src/companion-loop.mjs`)                         |
-|   │     * 轮询 `SMAPI-latest.txt` + StarDojo TCP `127.0.0.1:10783`    |
-|   │     * SL 时间线回滚检测、到期提醒、截图降采样 PNG 环形缓存        |
-|   │     * 主动时机 `judge` 直接复用 DSH `ctx.llm.stream`              |
-|   │     * 空闲核验后通过 `agent.followup` / `agent.inject` 投递       |
+|   │     * SMAPI 日志 + StarDojo TCP 10783 + PNG 环形截图缓存          |
+|   │     * SL 时间线回滚、到期提醒、主动时机 judge (复用 ctx.llm)      |
+|   │     * 接收未来 C# Mod 事件推送 (`POST /api/game-event`)           |
 |   ├── 本地持久化 (`src/store.mjs` -> Node 24 内置 `node:sqlite` v4)   |
-|   └── 轻量状态与配置面板 (`src/status-panel.mjs` -> 127.0.0.1:8766)   |
-|         实时查看游戏连接/目标/提醒，热更新 config.json                |
+|   ├── 本机语音运行时 (`src/voice/*`)                                  |
+|   │     * Windows 零编译 PowerShell+C# 辅助 (winmm/user32/XInput)     |
+|   │     * 双触发兜底：本机 VAD+ASR 唤醒词 / 全局键盘&手柄 PTT + 打断  |
+|   │     * 连续追问窗口 + 系统自带/OpenAI 兼容 TTS 播报回复与提醒      |
+|   ├── 异步旁路记忆提炼 (`src/memory-extractor.mjs`, 复用 ctx.llm)     |
+|   └── 本地状态与调试面板 (`src/status-panel.mjs` -> 127.0.0.1:8766)   |
+|                                                                       |
+|  [Preset 作用域插件: src/preset.mjs]                                  |
+|   └── 注册 11 个核心工具 + 2 个按 `vision.enabled` 条件开放的截图工具  |
 +-----------------------------------------------------------------------+
 ```
 
 ---
 
-## 二、一期设计定稿与关键约束
+## 二、已落地能力清单
 
-### 1. 插件化与单进程运行
-- **标准 DSH Bundle**：`package.json` 声明 `"dsh": { "bundle": { "patch": "./cordis.patch.yml" } }`，既可通过 `dsh plugin --profile web add` 安装进任意 DSH profile，也可通过 `run.cmd` 直接 `--patch` 拉起。
-- **零外部依赖**：完全基于 Node.js >= 24.9.0 内置模块（`node:sqlite`、`node:net`、`node:zlib`、`node:http`、`fetch`），Windows 下无需 Python、无需 C++ 原生编译。
-- **单会话不断流**：每次启动应用自动准备好 `stardew-partner` 会话；游戏过程中换存档或 SL 重读不撕裂会话，通过 `agent.inject` 注入边界标记并在 SQLite 层按 `save_profile_id` 强隔离。
+### 一期能力（稳定运行）
+1. **标准 DSH Bundle 与模式隔离**：通过 `src/preset.mjs` 在 `preset-stardew-partner` 作用域内注册工具，并通过 `ctx.agentPresets.presetForSession` + `agent-preset/selected` 跟踪桌面版空白会话切换。
+2. **统一配置与实时采样注入**：`config.json` 与 `http://127.0.0.1:8766/` 面板热更新，通过 `'agent/request'` 钩子将 `temperature` / `maxTokens` 实时应用于每一轮 `stardew-partner` 文字/语音对话。
+3. **跨模型工具容错与 `v0.2.0` 旧库兼容**：兼容 `v0.2.0` SQLite 完整表结构与约束，清洗 `"null"`/`""` 占位符，优先明确日历不被 `relative_days=0` 覆盖，自动推断省略的 `scope`。
+4. **SL 时间线回滚与截图环形缓存**：`plan_state_history` 流水表驱动回档自动恢复游戏内提醒与目标待核对，RGBA 画面降采样压缩为 640×360 PNG 环形保留最近 30 张。
 
-### 2. 统一配置与对话采样参数生效
-- **单一热重载配置**：默认位于 `%LOCALAPPDATA%\StardewPartner\config.json`（可通过 `http://127.0.0.1:8766/` 可视化编辑并热生效）。
-- **一期文字对话采样控制**：核查 `@deepseek-ai/dsh@0.2.2-rc.5` 源码，`dsh-llm` 的 `GenerateOptions` 原生透传 `temperature`、`maxTokens`、`stop`（不含 `top_p`/`top_k`）。插件通过 `'agent/request'` waterfall 钩子将 `chat.temperature`（及可选 `chat.maxTokens`）实时注入每一轮 `stardew-partner` 模型请求，保证文字对话即时按配置参数生成。
-- **无双份模型 Key**：主对话与后台主动 `judge` 均直接复用 DSH 的 **Settings → Models** 凭据体系（`proactive.judgeModel` 留空则复用当前会话模型，也可指定为已配的其他轻量模型）。
-
-### 3. 跨模型工具容错（根治实测 Bug）
-- 使用 DSH 原生工具注册接口，保留清晰扁平的 JSON Schema（不再出现 Pydantic schema 清理误删 `title` 属性的缺陷）。
-- 所有工具入参统一清洗 `""` / `"null"` / `"none"` / `"undefined"` 等占位字符串；`stardew_create_reminder` 中同时传入 `season + day` 与占位 `relative_days: 0` 时优先采用明确游戏日历；`game_day` 附带有效 `game_hhmm` 时自动按指定时刻触发；无效 `goal_id` 给出明确可执行的纠错指引。
-
-### 4. 游戏时间线回滚（SL Rollback）与截图环形缓存
-- 完整保留 v4 SQLite 结构（`save_profiles` 游标、`plan_state_history` 操作流水、`screenshot_frames` 环形索引）：
-  - 当 `load_epoch` 变化且游戏时间回退时，自动恢复已触发/过期的游戏内提醒为 `pending`，给刚完成的目标标记 `needs_recheck` 待玩家确认，保留现实时间提醒与全局偏好；
-  - 后台按状态变化降采样压缩 StarDojo `ScreenShot`（RGBA → 640×360 PNG），环形保留最近 30 张供二期视觉开放使用。
+### 二期能力（本轮落地）
+1. **无页面免点击本机语音（`src/voice/`）**
+   - `win-audio-helper.ps1`：基于 Windows 内置 `winmm.dll`（16kHz 单声道 PCM 采集）、`user32.dll`（全局键盘热键）与 `XInput`（全局手柄按键），星露谷全屏时依然有效；
+   - **双触发兜底**：特定词唤醒（本机能量 VAD 静音零开销 + OpenAI 兼容 ASR 识别，支持一句话唤醒与两段唤醒）与全局键盘/手柄按住说（支持播报中一键打断），均可独立关闭其中一种；
+   - **连续追问窗口**（默认 15 秒）与 **TTS 自动播报**（内置 Windows `System.Speech` / macOS `say` 零配置兜底 + OpenAI 兼容 `/audio/speech` 高品质语音），助手回复与后台到期提醒自动念出；
+   - 面板内置「测试语音播报」「停止播报」「模拟唤醒词输入」调试入口。
+2. **多模态视觉理解开放（`vision.enabled`）**
+   - 开启后向 `stardew-partner` 开放 `stardew_list_screenshots` 与 `stardew_get_screenshot`，通过 DSH `ctx.attachments.saveImage` 转为原生 `image` ContentBlock 交给视觉模型查看。
+3. **异步旁路记忆提炼（`memory.autoExtract`）**
+   - 监听 `agent/assistant-stream` 最终文本回复，在空闲间隙异步调用 `ctx.llm` 提炼隐式长期偏好并静默保存，不增加主回复延迟。
+4. **StarDojo C# Mod 推送事件接收口**
+   - `POST http://127.0.0.1:8766/api/game-event` 接收自定义 C# Mod 的轻量事件推送并防抖触发即时 `pollOnce()`。
 
 ---
 
-## 三、二期规划目标（Phase 2 Roadmap）
-
-1. **无页面免点击本机语音（双触发兜底 + 连续追问）**
-   - 在插件宿主机进程内直接接入本机麦克风与扬声器（彻底摆脱浏览器自动开麦与后台按键限制，`dsh web --no-open` 启动即可直接陪玩）。
-   - **双触发入口兜底（均可通过配置独立关闭其中一种，至少保留一种）**：
-     - **特定词唤醒（Wake Word）**：本机离线低功耗 KWS（如 Sherpa-ONNX / openWakeWord）监听自定义唤醒词（默认“小星”），不上传云端、零闲置成本；
-     - **手柄 / 键盘按住说话（Push-to-Talk）**：Windows 全局热键 / 手柄按键（如 `RightAlt` / `R3`）零误触触发，播报中按一下立即打断。
-   - **连续追问窗口**：由 `voice.followUpWindowSeconds`（默认 15 秒）控制，助手回复结束后短暂保持收音，无需每句重复喊唤醒词。
-   - **后台主动播报**：到期提醒与主动时机直接推送至本机语音播报队列，边玩游戏边听提醒。
-2. **StarDojo Mod 轻量化扩展（C# 端改造）**
-   - 直接输出稳定存档唯一标识及按需开关 `ScreenShot` 的轻量观察接口；
-   - 挂钩 SMAPI `Warped`、`MenuChanged`、`TimeChanged`、`DayStarted` 事件，主动推送实时事件替代轮询。
-3. **多模态视觉理解开放**
-   - 接入支持视觉输入的模型后，向模型开放 `stardew_list_screenshots` 与 `stardew_get_screenshot`，实现“看当前农场/箱子/菜单”与“回看刚才那一幕”。
-4. **异步旁路记忆提炼**
-   - 在空闲间隙异步提炼隐式玩家偏好与跨天游玩总结，降低主对话工具调用频率。
+## 三、后续可选增强（三期方向，待二期 `v0.4.0` Windows 实测跑稳后推进）
+1. **TTS 动态情绪与语气联动（语音沉浸感核心）**
+   - 结合游戏实时状态/事件（如矿洞残血、临近凌晨 2 点 → `urgent`；钓到大鱼、节日、升级、大丰收 → `excited`；睡前、雨天闲聊 → `gentle` 等）与/或 LLM 对话语境情绪信号，动态切换每轮语音播报的情绪与语速；
+   - 建立统一的情绪映射适配层：对支持自然语言指令的模型（如 OpenAI `gpt-4o-mini-tts` / CosyVoice2）映射为 `instructions`；对支持情感标签的模型（如豆包 TTS）映射为 `emotion` 枚举与强度；对不支持的引擎（如 Windows `system` TTS）自动降级忽略；
+   - 避免情绪标签污染 DSH 聊天界面原始文本（优先采用基于游戏事件的无侵入推断，或不破坏阅读体验的极简方式）。
+2. **多厂商 ASR / TTS 协议可扩展适配层（按配置切换）**
+   - 抽象统一的 ASR / TTS Provider 协议接口，通过 `config.json` / 配置面板中的 `provider`（及对应协议参数）自由切换不同厂商实现，而无需改动上层 `VoiceController` 状态机；
+   - 支持按需扩展非 OpenAI 标准协议的各主流厂商与本地引擎：如 OpenAI 兼容协议、智谱 BigModel（`glm-asr` / `glm-tts`）、火山引擎/豆包语音大模型（WebSocket/HTTP 专属协议与多情感标签）、阿里云百炼/DashScope（CosyVoice / Paraformer）、讯飞、Azure/Edge-TTS 以及本地语音服务。
+3. **三期语音沉浸感关联扩展（备选）**
+   - **流式分句 TTS 播报**：边生成边按标点切句合成播放，降低首字发声延迟；
+   - **搭子人设预设**：风格 Prompt + 音色 + 默认情绪一键切换。
+4. **StarDojo C# Mod 轻量化源码改造**（独立 C# SMAPI 工程）：挂钩 SMAPI `Warped` / `MenuChanged` / `TimeChanged` / `DayStarted` 推送至 `/api/game-event`，按需关闭默认截图载荷以进一步降低游戏内传输开销。
+5. **可选独立本地离线 KWS（Sherpa-ONNX 守护进程）**：如需在无本地 Whisper 服务时也实现零云端 ASR 的纯本地唤醒词检测，可作为可选独立侧车接入现有 `VoiceController`。

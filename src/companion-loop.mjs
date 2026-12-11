@@ -65,6 +65,10 @@ export class StardewRuntime {
     this.lastUserActivityMs = 0
     this.activeSessionId = null
     this.lastObservedModel = null
+    this.voiceController = null
+    this.memoryExtractor = null
+    this.lastGamePushEvent = null
+    this._pushPollTimer = null
 
     this._activeSaveId = null
     this._activeEpoch = null
@@ -91,6 +95,11 @@ export class StardewRuntime {
 
   dispose() {
     this._unsubscribeConfig?.()
+    if (this._pushPollTimer) {
+      clearTimeout(this._pushPollTimer)
+      this._pushPollTimer = null
+    }
+    this.voiceController?.dispose()
     this.store.close()
   }
 
@@ -491,6 +500,76 @@ export class StardewRuntime {
     return this.store.historySearch(targetSave, query, limit)
   }
 
+  listScreenshots({ limit = 8, saveProfileId = null } = {}) {
+    const { ident, profile } = this._activeIdentity()
+    const targetSave = saveProfileId || (profile && ident.status === 'loaded' ? profile.id : null)
+    return this.store.listScreenshots(targetSave, Math.max(1, Math.min(20, Number(limit) || 8)))
+  }
+
+  async getScreenshot({ target = 'current', saveProfileId = null } = {}) {
+    const { ident, profile } = this._activeIdentity()
+    const targetSave = saveProfileId || (profile && ident.status === 'loaded' ? profile.id : null)
+    if (target === 'current') {
+      if (ident.status !== 'loaded' || !profile) {
+        throw new DomainError('unavailable', '当前未进入游戏存档，无法获取实时画面截图。')
+      }
+      const { observation, screenshot } = await this.game.observeWithScreenshot(['location', 'game_clock'], { background: false })
+      if (!screenshot) {
+        throw new DomainError('unavailable', '当前 StarDojo 观察帧未包含截图数据。')
+      }
+      return {
+        status: 'ok',
+        source: 'live',
+        width: screenshot.width,
+        height: screenshot.height,
+        location: observation.data.location || null,
+        game_clock_text: formatClock(observation.data.game_clock),
+        pngBuffer: screenshot.png,
+        name: `stardew-live-${Date.now()}.png`,
+      }
+    }
+    const row = this.store.getScreenshotFrame(target, targetSave)
+    if (!row) {
+      throw new DomainError('not_found', `未找到截图记录 ${target}，请先用 stardew_list_screenshots 查询可用 ID。`)
+    }
+    if (!fs.existsSync(row.file_path)) {
+      throw new DomainError('not_found', '该截图文件已过期或被清理。')
+    }
+    const pngBuffer = fs.readFileSync(row.file_path)
+    return {
+      status: 'ok',
+      source: 'cached',
+      screenshot_id: row.id,
+      width: row.width,
+      height: row.height,
+      location: row.location || null,
+      game_clock_text: formatDateIndex(row.game_date_index, row.game_time_hhmm),
+      file_path: row.file_path,
+      pngBuffer,
+      name: path.basename(row.file_path),
+    }
+  }
+
+  /**
+   * Receiver for lightweight real-time push events from a future C# SMAPI StarDojo Mod
+   * (e.g. Warped / MenuChanged / TimeChanged / DayStarted) to trigger immediate observation.
+   */
+  handleGameEventPush(payload = {}) {
+    const kind = String(payload?.event || payload?.type || 'unknown').trim().slice(0, 64)
+    this.lastGamePushEvent = {
+      event: kind,
+      location: payload?.location || null,
+      received_at: isoNow(this.now()),
+    }
+    if (!this._pushPollTimer) {
+      this._pushPollTimer = setTimeout(() => {
+        this._pushPollTimer = null
+        void this.pollOnce().catch(() => undefined)
+      }, 250)
+    }
+    return { ok: true, accepted: true, event: this.lastGamePushEvent }
+  }
+
   // ---- Background observer loop: reminders, SL rollback, screenshots, proactive ----
 
   _isReminderExpired(plan, obs, now) {
@@ -855,6 +934,9 @@ export class StardewRuntime {
       dsh_busy: this.dshBusy,
       active_session_id: this.activeSessionId,
       last_observed_model: this.lastObservedModel,
+      last_game_push_event: this.lastGamePushEvent,
+      voice: this.voiceController ? this.voiceController.status() : null,
+      memory_extracted_count: this.memoryExtractor ? this.memoryExtractor.extractedCount : 0,
       data_dir: this.configManager.dataDir,
       config_path: this.configManager.configPath,
       config: this.configManager.get(),

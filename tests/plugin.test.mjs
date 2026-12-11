@@ -426,10 +426,12 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
     })
     applyPresetPlugin(fakeCtx)
 
-    // 1. All 11 native tools registered cleanly inside preset-scoped plugin and execute against shared runtime
-    assert.equal(registeredTools.length, 11)
+    // 1. All 11 core + 2 conditional vision tools registered cleanly inside preset-scoped plugin and execute against shared runtime
+    assert.equal(registeredTools.length, 13)
     assert.ok(registeredTools.some(t => t.name === 'stardew_save_goal'))
     assert.ok(registeredTools.some(t => t.name === 'stardew_create_reminder'))
+    assert.ok(registeredTools.some(t => t.name === 'stardew_list_screenshots'))
+    assert.ok(registeredTools.some(t => t.name === 'stardew_get_screenshot'))
     const briefTool = registeredTools.find(t => t.name === 'stardew_get_brief')
     const briefOut = JSON.parse(await briefTool.execute({}))
     assert.equal(briefOut.game_status, 'unknown')
