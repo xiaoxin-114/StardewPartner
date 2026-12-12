@@ -13,6 +13,7 @@ import crypto from 'node:crypto'
 
 import { EDGE_CHINESE_VOICES, synthesizeEdgeTts } from './edge-tts.mjs'
 import { mapEmotionForProvider } from './emotion.mjs'
+import { openWebSocket } from './ws-client.mjs'
 
 const registry = new Map()
 
@@ -211,45 +212,156 @@ registerTtsProvider('doubao', {
   },
 })
 
-// 3. Alibaba Cloud Bailian / DashScope TTS (Qwen-TTS & CosyVoice REST)
+// 3. Alibaba Cloud Bailian / DashScope TTS
+//    - Qwen-TTS (`qwen3-tts-flash` / `qwen-tts`): official HTTP REST (`multimodal-generation/generation`)
+//    - CosyVoice (`cosyvoice-v2` / `cosyvoice-v3-flash` / `cosyvoice-v3-plus`): official WSS (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`)
+//      (also supports Workspace HTTP REST if user explicitly sets an `https://.../SpeechSynthesizer` URL)
+async function synthesizeDashScopeCosyVoiceWss({
+  endpoint,
+  apiKey,
+  model,
+  voice,
+  format,
+  speed,
+  text,
+  instruct,
+  timeoutMs,
+  signal,
+  wsFactory = openWebSocket,
+}) {
+  const ws = await wsFactory(endpoint, {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'X-DashScope-DataInspection': 'enable',
+    },
+    timeoutMs: timeoutMs || 18000,
+    signal,
+  })
+  return new Promise((resolve, reject) => {
+    const taskId = crypto.randomUUID()
+    const audioChunks = []
+    let settled = false
+    const finish = (err, buf) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      ws.close()
+      if (err) reject(err)
+      else resolve(buf)
+    }
+    const onAbort = () => finish(new DOMException('Aborted', 'AbortError'))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => finish(new Error('阿里云百炼 CosyVoice WSS 合成超时')), timeoutMs || 20000)
+
+    ws.onBinary(chunk => {
+      if (chunk?.length) audioChunks.push(chunk)
+    })
+    ws.onText(raw => {
+      let msg
+      try { msg = JSON.parse(raw) } catch { return }
+      const ev = msg?.header?.event
+      if (ev === 'task-started') {
+        ws.sendText(JSON.stringify({
+          header: { action: 'continue-task', task_id: taskId, streaming: 'duplex' },
+          payload: { input: { text } },
+        }))
+        ws.sendText(JSON.stringify({
+          header: { action: 'finish-task', task_id: taskId, streaming: 'duplex' },
+          payload: { input: {} },
+        }))
+      } else if (ev === 'task-finished') {
+        if (audioChunks.length > 0) finish(null, Buffer.concat(audioChunks))
+        else finish(new Error('阿里云百炼 CosyVoice WSS 完成但未返回音频数据'))
+      } else if (ev === 'task-failed') {
+        finish(new Error(`阿里云百炼 CosyVoice WSS 失败：${msg?.header?.error_message || msg?.header?.error_code || '未知错误'}`))
+      }
+    })
+    ws.onError(err => finish(new Error(`阿里云百炼 CosyVoice WSS 错误：${err?.message || err}`)))
+    ws.onClose(() => {
+      if (!settled) {
+        if (audioChunks.length > 0) finish(null, Buffer.concat(audioChunks))
+        else finish(new Error('阿里云百炼 CosyVoice WSS 连接提前关闭'))
+      }
+    })
+    ws.drainInitial?.()
+
+    const params = {
+      text_type: 'PlainText',
+      voice,
+      format,
+      sample_rate: 22050,
+      volume: 50,
+      rate: speed,
+      pitch: 1.0,
+    }
+    if (instruct) params.instruction = instruct
+
+    ws.sendText(JSON.stringify({
+      header: { action: 'run-task', task_id: taskId, streaming: 'duplex' },
+      payload: {
+        task_group: 'audio',
+        task: 'tts',
+        function: 'SpeechSynthesizer',
+        model,
+        parameters: params,
+        input: {},
+      },
+    }))
+  })
+}
+
 registerTtsProvider('dashscope', {
-  label: '阿里云百炼 · DashScope（Qwen-TTS / CosyVoice）',
+  label: '阿里云百炼 · DashScope（CosyVoice WSS / Qwen-TTS）',
   supportsEmotion: true,
   requiresApiKey: true,
-  async synthesize({ text, ttsConfig, emotion, emotionEnabled, signal, fetchImpl = fetch }) {
+  async synthesize({ text, ttsConfig, emotion, emotionEnabled, signal, fetchImpl = fetch, wsFactory = openWebSocket }) {
     if (!ttsConfig.apiKey) {
       throw new Error('阿里云百炼 TTS 需要填写 DashScope API Key')
     }
-    const model = (ttsConfig.model || 'qwen3-tts-flash').trim()
-    const voice = (ttsConfig.voice || 'Cherry').trim()
-    const isCosyVoice = /cosyvoice/i.test(model) || /SpeechSynthesizer/i.test(ttsConfig.baseUrl || '')
+    const model = (ttsConfig.model || 'cosyvoice-v3-flash').trim()
+    const isCosyVoice = /cosyvoice/i.test(model) || /^wss?:\/\//i.test(ttsConfig.baseUrl || '')
+    const voice = (ttsConfig.voice || (isCosyVoice ? 'longanyang' : 'Cherry')).trim()
     const mapped = emotionEnabled
       ? mapEmotionForProvider('dashscope', emotion, { intensity: ttsConfig.emotionIntensity })
       : { instructions: '', rateDelta: 0 }
     const speed = clampSpeed(ttsConfig.speed, mapped.rateDelta)
-    const sig = combineSignal(signal, ttsConfig.timeoutMs || 20000)
-
-    let endpoint = (ttsConfig.baseUrl || '').trim()
-    let body
     let format = ttsConfig.format === 'wav' ? 'wav' : 'mp3'
+    let endpoint = (ttsConfig.baseUrl || '').trim()
 
+    // Route 1: CosyVoice official WebSocket protocol (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`)
+    if (isCosyVoice && !/^https?:\/\//i.test(endpoint)) {
+      const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
+      const audio = await synthesizeDashScopeCosyVoiceWss({
+        endpoint: wsUrl,
+        apiKey: ttsConfig.apiKey,
+        model,
+        voice,
+        format,
+        speed,
+        text,
+        instruct: emotionEnabled && /v3|instruct/i.test(model) ? mapped.instructions : '',
+        timeoutMs: ttsConfig.timeoutMs || 20000,
+        signal,
+        wsFactory,
+      })
+      return { audio, format, provider: 'dashscope' }
+    }
+
+    // Route 2: HTTP REST (Qwen-TTS multimodal-generation OR explicit Workspace CosyVoice SpeechSynthesizer URL)
+    const sig = combineSignal(signal, ttsConfig.timeoutMs || 20000)
+    let body
     if (isCosyVoice) {
-      if (!endpoint) {
-        endpoint = 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer'
-      }
       body = {
         model,
         input: { text },
         voice,
         format,
-        sample_rate: 24000,
+        sample_rate: 22050,
         rate: speed,
       }
-      if (emotionEnabled && mapped.instructions) {
-        body.instruct = mapped.instructions
-      }
+      if (emotionEnabled && mapped.instructions) body.instruct = mapped.instructions
     } else {
-      // Qwen-TTS multimodal generation REST API (returns audio wav URL or base64)
       if (!endpoint) {
         endpoint = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
       } else if (!/\/generation$/i.test(endpoint)) {

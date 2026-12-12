@@ -88,19 +88,62 @@ registerAsrProvider('zhipu', {
 })
 
 registerAsrProvider('dashscope', {
-  label: '阿里云百炼 · DashScope ASR',
+  label: '阿里云百炼 · DashScope Qwen3-ASR',
   async transcribe({ wavBuffer, asrConfig, fetchImpl = fetch }) {
-    const endpoint = resolveTranscriptionsUrl(
-      asrConfig?.baseUrl,
-      'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    )
-    return postMultipartAsr({
-      endpoint,
-      wavBuffer,
-      asrConfig: { ...asrConfig, model: asrConfig?.model || 'qwen3-asr-flash' },
-      zhipuMode: false,
-      fetchImpl,
+    if (!asrConfig?.apiKey) {
+      throw new Error('阿里云百炼 ASR 需要填写 DashScope API Key')
+    }
+    const rawBase = String(asrConfig.baseUrl || '').trim().replace(/\/+$/, '')
+    // If user explicitly provided an `/audio/transcriptions` endpoint, keep multipart fallback
+    if (/\/audio\/transcriptions$/i.test(rawBase)) {
+      return postMultipartAsr({
+        endpoint: rawBase,
+        wavBuffer,
+        asrConfig: { ...asrConfig, model: asrConfig?.model || 'qwen3-asr-flash' },
+        zhipuMode: false,
+        fetchImpl,
+      })
+    }
+    // Official DashScope Qwen3-ASR-Flash protocol: OpenAI-compatible chat/completions with `input_audio` data URL
+    const endpoint = rawBase
+      ? (/\/chat\/completions$/i.test(rawBase) ? rawBase : `${rawBase}/chat/completions`)
+      : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+    const resp = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${asrConfig.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: asrConfig?.model || 'qwen3-asr-flash',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'input_audio',
+                input_audio: {
+                  data: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
+                },
+              },
+            ],
+          },
+        ],
+        stream: false,
+        asr_options: { enable_itn: true },
+      }),
+      signal: AbortSignal.timeout(asrConfig?.timeoutMs || 15000),
     })
+    const raw = await resp.text()
+    if (!resp.ok) {
+      throw new Error(`阿里云百炼 ASR 返回 HTTP ${resp.status}：${raw.slice(0, 180)}`)
+    }
+    const parsed = JSON.parse(raw)
+    const content = parsed?.choices?.[0]?.message?.content
+    if (Array.isArray(content)) {
+      return content.map(b => b?.text || '').join('').trim()
+    }
+    return String(content || parsed?.text || '').trim()
   },
 })
 

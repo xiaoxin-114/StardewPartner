@@ -172,6 +172,49 @@ test('Multi-vendor TTS adapters support Doubao V1/V3, DashScope Qwen-TTS, OpenAI
   assert.equal(ds.format, 'wav')
   assert.equal(ds.audio.toString('utf8'), 'RIFF_WAV_DATA')
 
+  // 3b. DashScope CosyVoice official WSS protocol (run-task -> task-started -> continue-task -> finish-task -> binary audio)
+  const sentFrames = []
+  const dsWss = await getTtsProvider('dashscope').synthesize({
+    text: '百炼 CosyVoice WSS 测试',
+    emotion: 'excited',
+    emotionEnabled: true,
+    ttsConfig: { apiKey: 'dsk-wss', model: 'cosyvoice-v3-flash', voice: 'longanyang', format: 'mp3' },
+    wsFactory: async (url, opts) => {
+      assert.equal(url, 'wss://dashscope.aliyuncs.com/api-ws/v1/inference')
+      assert.equal(opts.headers.Authorization, 'Bearer dsk-wss')
+      const listeners = { text: [], binary: [], close: [], error: [] }
+      return {
+        onText: fn => listeners.text.push(fn),
+        onBinary: fn => listeners.binary.push(fn),
+        onClose: fn => listeners.close.push(fn),
+        onError: fn => listeners.error.push(fn),
+        close() {},
+        drainInitial() {},
+        sendText(str) {
+          const msg = JSON.parse(str)
+          sentFrames.push(msg)
+          if (msg.header.action === 'run-task') {
+            setTimeout(() => {
+              for (const fn of listeners.text) fn(JSON.stringify({ header: { event: 'task-started', task_id: msg.header.task_id } }))
+            }, 2)
+          } else if (msg.header.action === 'finish-task') {
+            setTimeout(() => {
+              for (const fn of listeners.binary) fn(Buffer.from('COSY_MP3_1'))
+              for (const fn of listeners.binary) fn(Buffer.from('_PART2'))
+              for (const fn of listeners.text) fn(JSON.stringify({ header: { event: 'task-finished', task_id: msg.header.task_id } }))
+            }, 2)
+          }
+        },
+      }
+    },
+  })
+  assert.equal(dsWss.provider, 'dashscope')
+  assert.equal(dsWss.format, 'mp3')
+  assert.equal(dsWss.audio.toString('utf8'), 'COSY_MP3_1_PART2')
+  assert.deepEqual(sentFrames.map(f => f.header.action), ['run-task', 'continue-task', 'finish-task'])
+  assert.equal(sentFrames[0].payload.model, 'cosyvoice-v3-flash')
+  assert.equal(sentFrames[0].payload.parameters.voice, 'longanyang')
+
   // 4. OpenAI gpt-4o-mini-tts sends dynamic `instructions`
   let oaBody = null
   await getTtsProvider('openai').synthesize({
@@ -196,15 +239,18 @@ test('Multi-vendor TTS adapters support Doubao V1/V3, DashScope Qwen-TTS, OpenAI
   assert.ok(listTtsProviders().some(p => p.id === 'custom-test'))
 })
 
-test('Multi-vendor ASR supports Doubao Flash ASR and DashScope adapters', async () => {
+test('Multi-vendor ASR supports Doubao Flash ASR and DashScope Qwen3-ASR chat/completions input_audio', async () => {
   const client = new AsrClient({
     fetchImpl: async (url, init) => {
       if (String(url).includes('openspeech.bytedance.com')) {
         assert.equal(init.headers['X-Api-Access-Key'], 'db-token')
         return new Response(JSON.stringify({ result: { text: '豆包识别结果' } }), { status: 200 })
       }
-      assert.ok(String(url).includes('dashscope.aliyuncs.com'))
-      return new Response(JSON.stringify({ text: '百炼识别结果' }), { status: 200 })
+      assert.equal(String(url), 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions')
+      const body = JSON.parse(init.body)
+      assert.equal(body.model, 'qwen3-asr-flash')
+      assert.ok(body.messages[0].content[0].input_audio.data.startsWith('data:audio/wav;base64,'))
+      return new Response(JSON.stringify({ choices: [{ message: { content: '百炼识别结果' } }] }), { status: 200 })
     },
   })
   const r1 = await client.transcribePcm16(makeLoudPcm(500), { provider: 'doubao', apiKey: 'db-token', appId: 'app1' })
