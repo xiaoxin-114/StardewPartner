@@ -15,7 +15,10 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
+import { PERSONA_STYLE_PRESETS } from '../config.mjs'
 import { AsrClient } from './asr-client.mjs'
+import { EMOTIONS, inferSpeechEmotion } from './emotion.mjs'
+import { SentenceChunker } from './stream-speaker.mjs'
 import { TtsPlayer } from './tts-player.mjs'
 import { computePcm16Rms, matchWakeWord, parseWakePhrases } from './wav.mjs'
 
@@ -31,6 +34,7 @@ export class VoiceController {
   constructor({
     configManager,
     onUserUtterance,
+    getContext = () => ({ gameObservation: null, personaStyle: 'casual' }),
     asrClient = null,
     ttsPlayer = null,
     platform = process.platform,
@@ -38,6 +42,7 @@ export class VoiceController {
   }) {
     this.configManager = configManager
     this.onUserUtterance = onUserUtterance
+    this.getContext = getContext
     this.asr = asrClient || new AsrClient()
     this.tts = ttsPlayer || new TtsPlayer({ platform })
     this.platform = platform
@@ -50,12 +55,17 @@ export class VoiceController {
     this.lastTriggeredBy = null
     this.lastError = null
     this.lastSpokenText = ''
+    this.lastEmotion = 'neutral'
+    this.lastEmotionReason = ''
+    this.lastTtsProvider = ''
     this.currentRms = 0
     this.peakRms = 0
     this.noiseFloor = 0.004
     this._audioChunksSeen = 0
     this.debugLogPath = configManager?.dataDir ? path.join(configManager.dataDir, 'voice-debug.log') : null
     this._logs = []
+    this._streamTurns = new Map() // turnKey -> { chunker, sourceKind, spokenCount, lastPromise }
+    this._cancelledTurns = new Set()
 
     this._helperProc = null
     this._pttActive = false
@@ -135,6 +145,12 @@ export class VoiceController {
       ptt_gamepad: cfg.pushToTalk.gamepadButton,
       followup_active: this._followUpUntilMs > this.now(),
       speaking: this.tts.isSpeaking,
+      tts_provider: this.lastTtsProvider || cfg.tts?.provider || 'edge',
+      streaming_tts: Boolean(cfg.streamingTts),
+      emotion_enabled: Boolean(cfg.emotion?.enabled),
+      last_emotion: this.lastEmotion,
+      last_emotion_label: EMOTIONS[this.lastEmotion]?.label || this.lastEmotion,
+      last_emotion_reason: this.lastEmotionReason,
       last_transcript: this.lastTranscript,
       last_triggered_by: this.lastTriggeredBy,
       last_spoken: this.lastSpokenText,
@@ -280,7 +296,9 @@ export class VoiceController {
     if (!cfg.enabled || !cfg.pushToTalk.enabled) return
 
     if (pressed) {
-      // Barge-in: immediately interrupt ongoing TTS playback!
+      // Barge-in: immediately interrupt ongoing TTS playback AND silence any active streaming turn!
+      for (const k of this._streamTurns.keys()) this._cancelledTurns.add(k)
+      this._streamTurns.clear()
       if (this.tts.isSpeaking) {
         this.tts.stop()
       }
@@ -449,41 +467,167 @@ export class VoiceController {
     return { handled: true, wakeOnly: false, command: commandText, source: triggerKind }
   }
 
-  /** Speak an assistant reply (or proactive reminder) and open the follow-up window afterward. */
-  async speakReply(text, { openFollowUp = true } = {}) {
-    const cfg = this.configManager.get().voice
-    if (!cfg.enabled || !cfg.speakReplies) return { spoken: false, skipped: true }
-    const clean = String(text || '').trim()
-    if (!clean) return { spoken: false, skipped: true }
-
-    this.state = 'speaking'
-    this.lastSpokenText = clean.slice(0, 280)
-    try {
-      const res = await this.tts.speak(clean, cfg.tts)
-      this.lastError = null
-      if (res.spoken && openFollowUp && cfg.enabled && cfg.followUpWindowSeconds > 0) {
-        this._openFollowUpWindow()
-      } else if (this.state === 'speaking') {
-        this.state = 'standby'
+  _resolveEffectiveTtsConfig() {
+    const full = this.configManager.get()
+    const voiceCfg = full.voice
+    const ttsCfg = {
+      ...voiceCfg.tts,
+      emotionIntensity: voiceCfg.emotion?.intensity ?? 1.0,
+    }
+    if (voiceCfg.linkPersonaVoice && ttsCfg.provider === 'edge') {
+      const styleMeta = PERSONA_STYLE_PRESETS[full.chat?.personaStyle || 'casual']
+      if (styleMeta?.edgeVoice) {
+        ttsCfg.edgeVoice = styleMeta.edgeVoice
       }
+    }
+    return { voiceCfg, ttsCfg, personaStyle: full.chat?.personaStyle || 'casual' }
+  }
+
+  _inferEmotionFor(text, { explicitEmotion = null, sourceKind = 'reply' } = {}) {
+    const { voiceCfg, personaStyle } = this._resolveEffectiveTtsConfig()
+    if (explicitEmotion && Object.prototype.hasOwnProperty.call(EMOTIONS, explicitEmotion)) {
+      return { emotion: explicitEmotion, reason: 'explicit', enabled: true }
+    }
+    if (!voiceCfg.emotion?.enabled) {
+      return { emotion: 'neutral', reason: 'disabled', enabled: false }
+    }
+    const ctxInfo = this.getContext ? (this.getContext() || {}) : {}
+    const res = inferSpeechEmotion({
+      text,
+      gameObservation: ctxInfo.gameObservation || null,
+      personaStyle: ctxInfo.personaStyle || personaStyle,
+      sourceKind,
+    })
+    return { ...res, enabled: true }
+  }
+
+  /** Begin an incremental streaming TTS turn (called on `agent/assistant-stream` `start`). */
+  beginStreamTurn(turnKey, { sourceKind = 'reply' } = {}) {
+    this._cancelledTurns.delete(turnKey)
+    this._streamTurns.set(turnKey, {
+      chunker: new SentenceChunker(),
+      sourceKind,
+      spokenCount: 0,
+      lastPromise: null,
+    })
+  }
+
+  /** Feed incremental assistant `text-delta` for sentence-by-sentence low-latency playback. */
+  pushStreamDelta(turnKey, delta) {
+    if (!delta || this._cancelledTurns.has(turnKey)) return
+    const { voiceCfg } = this._resolveEffectiveTtsConfig()
+    if (!voiceCfg.enabled || !voiceCfg.speakReplies || !voiceCfg.streamingTts) return
+    const turn = this._streamTurns.get(turnKey)
+    if (!turn) return
+    const sentences = turn.chunker.push(delta)
+    for (const sentence of sentences) {
+      turn.spokenCount += 1
+      turn.lastPromise = this._enqueueSentence(sentence, { sourceKind: turn.sourceKind })
+    }
+  }
+
+  /** Cancel an in-progress streaming turn (e.g. when the LLM starts emitting a tool call). */
+  cancelStreamTurn(turnKey) {
+    this._cancelledTurns.add(turnKey)
+    this._streamTurns.delete(turnKey)
+  }
+
+  /** Finalize an assistant turn: flush trailing streamed fragment or speak full non-streamed text. */
+  async endStreamTurn(turnKey, { hasToolCall = false, fullText = '', openFollowUp = true, sourceKind = 'reply' } = {}) {
+    const turn = this._streamTurns.get(turnKey)
+    this._streamTurns.delete(turnKey)
+    if (this._cancelledTurns.has(turnKey)) {
+      this._cancelledTurns.delete(turnKey)
+      return { spoken: false, aborted: true }
+    }
+    if (hasToolCall) return { spoken: false, skipped: true }
+
+    const { voiceCfg } = this._resolveEffectiveTtsConfig()
+    if (!voiceCfg.enabled || !voiceCfg.speakReplies) return { spoken: false, skipped: true }
+
+    if (voiceCfg.streamingTts && turn) {
+      const rest = turn.chunker.flush()
+      for (const sentence of rest) {
+        turn.spokenCount += 1
+        turn.lastPromise = this._enqueueSentence(sentence, { sourceKind: turn.sourceKind || sourceKind })
+      }
+      if (turn.spokenCount > 0 && turn.lastPromise) {
+        const res = await turn.lastPromise
+        if (res?.spoken && openFollowUp && voiceCfg.enabled && voiceCfg.followUpWindowSeconds > 0) {
+          this._openFollowUpWindow()
+        } else if (this.state === 'speaking') {
+          this.state = 'standby'
+        }
+        return res
+      }
+      return { spoken: false, skipped: true }
+    }
+
+    return this.speakReply(fullText, { openFollowUp, sourceKind })
+  }
+
+  async _enqueueSentence(sentence, { explicitEmotion = null, sourceKind = 'reply' } = {}) {
+    const { ttsCfg } = this._resolveEffectiveTtsConfig()
+    const emo = this._inferEmotionFor(sentence, { explicitEmotion, sourceKind })
+    this.state = 'speaking'
+    this.lastSpokenText = sentence.slice(0, 280)
+    this.lastEmotion = emo.emotion
+    this.lastEmotionReason = emo.reason
+    try {
+      const res = await this.tts.speak(sentence, ttsCfg, {
+        emotion: emo.emotion,
+        emotionEnabled: emo.enabled,
+      })
+      this.lastTtsProvider = res?.provider || ttsCfg.provider
+      if (res?.fallbackFrom) {
+        this._log('tts_fallback', `${res.fallbackFrom} 失败(${res.fallbackReason}) -> 已降级系统语音`)
+      } else {
+        this._log('tts_ok', `[${this.lastTtsProvider}/${emo.emotion}] 「${sentence.slice(0, 48)}」`)
+      }
+      this.lastError = null
       return res
     } catch (err) {
       this.lastError = err?.message || '语音播报失败'
+      this._log('tts_err', `[${ttsCfg.provider}] ${this.lastError}`)
       if (this.state === 'speaking') this.state = 'standby'
       return { spoken: false, error: this.lastError }
     }
   }
 
+  /** Speak an assistant reply (or proactive reminder) and open the follow-up window afterward. */
+  async speakReply(text, { openFollowUp = true, emotion = null, sourceKind = 'reply' } = {}) {
+    const { voiceCfg } = this._resolveEffectiveTtsConfig()
+    if (!voiceCfg.enabled || !voiceCfg.speakReplies) return { spoken: false, skipped: true }
+    const clean = String(text || '').trim()
+    if (!clean) return { spoken: false, skipped: true }
+
+    const res = await this._enqueueSentence(clean, { explicitEmotion: emotion, sourceKind })
+    if (res?.spoken && openFollowUp && voiceCfg.enabled && voiceCfg.followUpWindowSeconds > 0) {
+      this._openFollowUpWindow()
+    } else if (this.state === 'speaking') {
+      this.state = 'standby'
+    }
+    return res
+  }
+
   /** One-click TTS self-test callable from the status dashboard even while voice.enabled=false. */
-  async testSpeak(sampleText = '你好，我是星露谷陪玩助手小星，语音播报已经就绪啦！') {
-    const cfg = this.configManager.get().voice
+  async testSpeak(sampleText = '你好呀，我是星露谷陪玩小星！快两点了记得回家睡觉哦！', { emotion = null } = {}) {
+    const { ttsCfg } = this._resolveEffectiveTtsConfig()
+    const emo = this._inferEmotionFor(sampleText, { explicitEmotion: emotion })
     this.lastSpokenText = sampleText
+    this.lastEmotion = emo.emotion
+    this.lastEmotionReason = emo.reason
     try {
-      const res = await this.tts.speak(sampleText, cfg.tts)
+      const res = await this.tts.speak(sampleText, ttsCfg, {
+        emotion: emo.emotion,
+        emotionEnabled: emo.enabled,
+      })
+      this.lastTtsProvider = res?.provider || ttsCfg.provider
       this.lastError = null
-      return { ok: true, ...res }
+      return { ok: true, emotion: emo.emotion, ...res }
     } catch (err) {
       this.lastError = err?.message || '语音测试失败'
+      this._log('tts_test_err', `[${ttsCfg.provider}] ${this.lastError}`)
       return { ok: false, message: this.lastError }
     }
   }

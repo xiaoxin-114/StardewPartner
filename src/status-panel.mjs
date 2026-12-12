@@ -90,8 +90,8 @@ const PANEL_HTML = `<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>星露谷陪玩助手（DSH 插件 · 二期状态与配置）</h1>
-      <div class="sub">实时查看游戏连接、目标/提醒与本机语音状态，调整参数保存即热生效。</div>
+      <h1>星露谷陪玩助手（DSH 插件 · 三期多厂商语音与情绪版）</h1>
+      <div class="sub">实时查看游戏连接、目标/提醒、多厂商语音与情绪状态，保存即热生效。</div>
     </div>
     <div>
       <button class="sec" id="refreshBtn">刷新状态</button>
@@ -108,6 +108,14 @@ const PANEL_HTML = `<!doctype html>
       <h2>本机语音状态 <span id="voiceBadge" class="badge">未开启</span></h2>
       <div class="kv" id="voiceKv"></div>
       <div class="row" style="margin-top:12px">
+        <select id="testEmotion" style="width:auto;margin-top:0">
+          <option value="">自动情绪</option>
+          <option value="excited">开心激动</option>
+          <option value="urgent">紧张催促</option>
+          <option value="gentle">温柔轻声</option>
+          <option value="playful">俏皮调侃</option>
+          <option value="serious">冷静干练</option>
+        </select>
         <button class="sec" id="testTtsBtn">测试语音播报</button>
         <button class="danger" id="stopTtsBtn">停止播报</button>
       </div>
@@ -183,23 +191,15 @@ const PANEL_HTML = `<!doctype html>
       </div>
 
       <div>
-        <div class="sub">二期免点击本机语音（双触发兜底，可独立关闭其中一种）</div>
-        <label class="check"><input type="checkbox" id="voiceEnabled" /> <b>启用本机免点击语音陪玩</b></label>
+        <div class="sub">免点击本机语音（按键触发优先 / 可选唤醒词，支持流式分句与动态情绪）</div>
+        <label class="check"><input type="checkbox" id="voiceEnabled" /> <b>启用本机语音陪玩</b></label>
         <label class="check"><input type="checkbox" id="voiceSpeakReplies" /> 自动语音播报助手回复与到期提醒</label>
+        <label class="check"><input type="checkbox" id="voiceStreamingTts" /> <b>流式分句低延迟播报</b>（边生成边播，显著降低首字延迟）</label>
+        <label class="check"><input type="checkbox" id="voiceEmotionEnabled" /> <b>游戏状态动态情绪联动</b>（残血/凌晨2点紧迫、丰收兴奋、雨夜温柔）</label>
+        <label class="check"><input type="checkbox" id="voiceLinkPersona" /> 随搭子风格自动联动 Edge 神经音色</label>
         <label class="check"><input type="checkbox" id="voiceChime" /> 唤醒成功播放提示音</label>
 
         <hr />
-        <label class="check"><input type="checkbox" id="voiceWake" /> 启用特定词唤醒（Wake Word）</label>
-        <div class="row">
-          <label style="flex:1;margin-top:4px">主唤醒词<input type="text" id="voicePhrase" /></label>
-          <label style="flex:1;margin-top:4px">别名（逗号分隔）<input type="text" id="voiceAliases" /></label>
-        </div>
-        <div class="row">
-          <label style="flex:1;margin-top:4px">VAD 音量阈值<input type="number" step="0.005" min="0.003" max="0.5" id="voiceVad" /></label>
-          <label style="flex:1;margin-top:4px">停顿判尾(ms)<input type="number" step="50" min="300" max="5000" id="voiceSilence" /></label>
-          <label style="flex:1;margin-top:4px">追问窗口(秒)<input type="number" min="0" max="120" id="voiceFollowUp" /></label>
-        </div>
-
         <label class="check"><input type="checkbox" id="voicePtt" /> 启用手柄 / 键盘按住说话（支持随时打断播报）</label>
         <div class="row">
           <label style="flex:1;margin-top:4px">键盘热键
@@ -225,51 +225,116 @@ const PANEL_HTML = `<!doctype html>
               <option value="None">禁用手柄</option>
             </select>
           </label>
+          <label style="flex:0.8;margin-top:4px">追问窗口(秒)<input type="number" min="0" max="120" id="voiceFollowUp" /></label>
+        </div>
+
+        <label class="check"><input type="checkbox" id="voiceWake" /> 启用特定词唤醒（可选，不用可直接取消勾选）</label>
+        <div class="row">
+          <label style="flex:1;margin-top:4px">主唤醒词<input type="text" id="voicePhrase" /></label>
+          <label style="flex:1;margin-top:4px">别名（逗号分隔）<input type="text" id="voiceAliases" /></label>
+        </div>
+        <div class="row">
+          <label style="flex:1;margin-top:4px">VAD 音量阈值<input type="number" step="0.005" min="0.003" max="0.5" id="voiceVad" /></label>
+          <label style="flex:1;margin-top:4px">停顿判尾(ms)<input type="number" step="50" min="300" max="5000" id="voiceSilence" /></label>
+          <label style="flex:1;margin-top:4px">情绪强度 (0.4~1.5)<input type="number" step="0.1" min="0.4" max="1.5" id="voiceEmotionIntensity" /></label>
         </div>
 
         <hr />
-        <div class="sub">快捷填入语音厂商预设（填入后只需补 API Key 并点保存）</div>
+        <div class="sub">一键快捷预设（按厂商自动填入协议与推荐模型）</div>
         <div class="row" style="margin-top:6px">
-          <button type="button" class="sec mini" id="presetZhipu">智谱 BigModel (glm-asr/tts)</button>
-          <button type="button" class="sec mini" id="presetSilicon">硅基流动 (SenseVoice/CosyVoice)</button>
-          <button type="button" class="sec mini" id="presetLocal">本机 Whisper + 免费系统语音</button>
+          <button type="button" class="sec mini" id="presetEdge">微软 Edge 神经语音（免费零Key）</button>
+          <button type="button" class="sec mini" id="presetDoubaoV1">豆包 TTS V1（多情感）</button>
+          <button type="button" class="sec mini" id="presetDoubaoV3">豆包 TTS V3（Seed-TTS 2.0）</button>
+          <button type="button" class="sec mini" id="presetDashscope">阿里云百炼 Qwen-TTS</button>
+          <button type="button" class="sec mini" id="presetSilicon">硅基流动</button>
+          <button type="button" class="sec mini" id="presetZhipu">智谱 BigModel</button>
+          <button type="button" class="sec mini" id="presetLocal">本机 Whisper</button>
         </div>
 
         <hr />
-        <div class="sub">ASR 语音转文字（OpenAI Whisper 兼容，如硅基流动 / 智谱 / 本机 Whisper）</div>
-        <label>ASR Base URL
-          <input type="text" id="asrBaseUrl" placeholder="例如 https://api.siliconflow.cn/v1 或 https://open.bigmodel.cn/api/paas/v4" />
-        </label>
+        <div class="sub">ASR 语音转文字（按协议厂商切换）</div>
         <div class="row">
+          <label style="flex:1;margin-top:4px">ASR 厂商协议
+            <select id="asrProvider">
+              <option value="openai">OpenAI 兼容（硅基流动 / OpenAI / 本机 Whisper）</option>
+              <option value="zhipu">智谱 BigModel（glm-asr-2512）</option>
+              <option value="dashscope">阿里云百炼 · DashScope</option>
+              <option value="doubao">火山引擎 · 豆包极速识别 (Flash ASR)</option>
+            </select>
+          </label>
           <label style="flex:1;margin-top:4px">ASR Model<input type="text" id="asrModel" /></label>
-          <label style="flex:1;margin-top:4px">ASR API Key<input type="password" id="asrApiKey" placeholder="留空保持已保存密钥" /></label>
+        </div>
+        <label>ASR Base URL（智谱/百炼/豆包可留空用官方默认）
+          <input type="text" id="asrBaseUrl" placeholder="例如 https://api.siliconflow.cn/v1 或 http://127.0.0.1:8000/v1" />
+        </label>
+        <div class="row">
+          <label style="flex:1;margin-top:4px">ASR API Key / Token<input type="password" id="asrApiKey" placeholder="留空保持已保存密钥" /></label>
+          <label style="flex:0.8;margin-top:4px" id="asrAppIdWrap">ASR AppID（豆包用）<input type="text" id="asrAppId" placeholder="可选" /></label>
         </div>
 
         <hr />
-        <div class="sub">TTS 语音播报（默认 Windows 系统语音零配置兜底）</div>
+        <div class="sub">TTS 语音播报（默认微软 Edge 免费高拟真神经语音，告别系统人机声）</div>
         <div class="row">
-          <label style="flex:1;margin-top:4px">TTS 引擎
+          <label style="flex:1.4;margin-top:4px">TTS 厂商协议
             <select id="ttsProvider">
-              <option value="system">系统自带语音（免费零配置）</option>
-              <option value="openai">OpenAI 兼容云端/本地 TTS</option>
+              <option value="edge">微软 Edge 神经语音（免费零 Key 推荐）</option>
+              <option value="doubao">火山引擎 · 豆包语音大模型（原生多情感）</option>
+              <option value="dashscope">阿里云百炼 · DashScope（Qwen-TTS / CosyVoice）</option>
+              <option value="openai">OpenAI 兼容（OpenAI / 硅基流动 / 智谱 / 本地）</option>
+              <option value="system">系统自带语音（纯离线兜底）</option>
             </select>
           </label>
-          <label style="flex:0.8;margin-top:4px">返回格式
+          <label style="flex:0.7;margin-top:4px">语速 (0.5~2.0)<input type="number" step="0.1" min="0.5" max="2.0" id="ttsSpeed" /></label>
+          <label style="flex:0.7;margin-top:4px" id="ttsFormatWrap">返回格式
             <select id="ttsFormat">
-              <option value="mp3">mp3（通用）</option>
-              <option value="wav">wav（智谱必选）</option>
+              <option value="mp3">mp3</option>
+              <option value="wav">wav</option>
             </select>
           </label>
-          <label style="flex:0.8;margin-top:4px">语速 (0.5~2.0)<input type="number" step="0.1" min="0.5" max="2.0" id="ttsSpeed" /></label>
         </div>
-        <label>TTS Base URL（仅 openai 模式需要）
-          <input type="text" id="ttsBaseUrl" placeholder="例如 https://api.siliconflow.cn/v1 或 https://open.bigmodel.cn/api/paas/v4" />
-        </label>
-        <div class="row">
-          <label style="flex:1;margin-top:4px">TTS Model<input type="text" id="ttsModel" /></label>
-          <label style="flex:1;margin-top:4px">TTS Voice<input type="text" id="ttsVoice" /></label>
-          <label style="flex:1;margin-top:4px">TTS API Key<input type="password" id="ttsApiKey" placeholder="留空保持已保存密钥" /></label>
+
+        <div id="ttsEdgeSection">
+          <label>Edge 中文神经音色（免费零 Key，选好点保存立刻可试听）
+            <select id="ttsEdgeVoice">
+              <option value="zh-CN-XiaoxiaoNeural">晓晓 · 温暖自然女声（推荐）</option>
+              <option value="zh-CN-XiaoyiNeural">晓伊 · 活泼亲切女声</option>
+              <option value="zh-CN-YunxiNeural">云希 · 阳光少年男声</option>
+              <option value="zh-CN-YunjianNeural">云健 · 沉稳活力男声</option>
+              <option value="zh-CN-YunyangNeural">云扬 · 清晰干练男声</option>
+              <option value="zh-CN-liaoning-XiaobeiNeural">晓北 · 东北俏皮女声</option>
+              <option value="zh-TW-HsiaoChenNeural">晓臻 · 温柔台湾女声</option>
+            </select>
+          </label>
         </div>
+
+        <div id="ttsDoubaoSection" style="display:none">
+          <div class="row">
+            <label style="flex:0.7;margin-top:4px">豆包接口版本
+              <select id="ttsDoubaoVer">
+                <option value="v1">V1 (/api/v1/tts · AppID + Token)</option>
+                <option value="v3">V3 (/api/v3/tts · Seed-TTS 2.0)</option>
+              </select>
+            </label>
+            <label style="flex:1;margin-top:4px">AppID<input type="text" id="ttsAppId" placeholder="火山引擎控制台 AppID" /></label>
+          </div>
+          <div class="row">
+            <label style="flex:1;margin-top:4px">Cluster (V1)<input type="text" id="ttsCluster" placeholder="volcano_tts" /></label>
+            <label style="flex:1;margin-top:4px">Resource-Id (V3)<input type="text" id="ttsResourceId" placeholder="seed-tts-2.0" /></label>
+          </div>
+        </div>
+
+        <div id="ttsCloudSection">
+          <label id="ttsBaseUrlWrap">TTS Base URL（豆包/百炼留空自动走官方接口，OpenAI/硅基流动/智谱必填）
+            <input type="text" id="ttsBaseUrl" placeholder="例如 https://api.siliconflow.cn/v1 或 https://open.bigmodel.cn/api/paas/v4" />
+          </label>
+          <div class="row">
+            <label style="flex:1;margin-top:4px" id="ttsModelWrap">TTS Model<input type="text" id="ttsModel" /></label>
+            <label style="flex:1;margin-top:4px">音色 Voice / Speaker<input type="text" id="ttsVoice" placeholder="如 Cherry / zh_female_shuangkuaisisi_moon_bigtts" /></label>
+            <label style="flex:1;margin-top:4px">TTS API Key / Token<input type="password" id="ttsApiKey" placeholder="留空保持已保存密钥" /></label>
+          </div>
+          <label class="check" id="ttsInstructWrap"><input type="checkbox" id="ttsSendInstructions" /> 透传情绪自然语言 instructions（OpenAI gpt-4o-mini-tts 等支持）</label>
+        </div>
+        <label class="check"><input type="checkbox" id="ttsFallbackSystem" /> 断网或云端 TTS 报错时自动回退本机系统语音兜底</label>
       </div>
     </div>
     <div class="row" style="margin-top:16px">
@@ -319,7 +384,8 @@ async function loadStatus(forceForm = false) {
 
   const pct = Math.min(100, Math.round(((v.current_rms || 0) / Math.max(0.05, (v.effective_threshold || 0.02) * 3)) * 100));
   const vRows = [
-    ['触发模式', (v.wake_word_enabled ? '唤醒词「' + esc(v.wake_phrase) + '」' : '唤醒词关闭') + ' / ' + (v.ptt_enabled ? '按键 ' + esc(v.ptt_hotkey) + ' · 手柄 ' + esc(v.ptt_gamepad) : '按键关闭')],
+    ['触发模式', (v.ptt_enabled ? '按键 ' + esc(v.ptt_hotkey) + ' · 手柄 ' + esc(v.ptt_gamepad) : '按键关闭') + ' / ' + (v.wake_word_enabled ? '唤醒词「' + esc(v.wake_phrase) + '」' : '唤醒词关闭')],
+    ['TTS & 情绪', '引擎 <code>' + esc(v.tts_provider || 'edge') + '</code> · 流式 <code>' + (v.streaming_tts ? '开' : '关') + '</code> · 情绪 <code>' + esc(v.last_emotion_label || v.last_emotion || '自然') + '</code>' + (v.last_emotion_reason ? ' (' + esc(v.last_emotion_reason) + ')' : '')],
     ['硬件状态', '辅助进程: <code>' + (v.helper_running ? '运行中' : '未启动') + '</code> · 麦克风: <code>' + (v.mic_available ? '已就绪' : '未捕获') + '</code> (帧 ' + (v.audio_chunks_seen || 0) + ')'],
     ['实时音量', '当前 <code>' + (v.current_rms ?? 0) + '</code> · 峰值 <code>' + (v.peak_rms ?? 0) + '</code> · 底噪 <code>' + (v.noise_floor ?? 0) + '</code> · 触发线 <code>' + (v.effective_threshold ?? 0) + '</code><div class="meter"><div style="width:' + pct + '%"></div></div>'],
     ['最近识别', v.last_transcript ? esc(v.last_transcript) + ' (' + esc(v.last_triggered_by || '-') + ')' : '-'],
@@ -364,6 +430,10 @@ async function loadStatus(forceForm = false) {
 
     $('voiceEnabled').checked = !!c.voice.enabled;
     $('voiceSpeakReplies').checked = !!c.voice.speakReplies;
+    $('voiceStreamingTts').checked = c.voice.streamingTts !== false;
+    $('voiceEmotionEnabled').checked = c.voice.emotion?.enabled !== false;
+    $('voiceEmotionIntensity').value = c.voice.emotion?.intensity ?? 1.0;
+    $('voiceLinkPersona').checked = !!c.voice.linkPersonaVoice;
     $('voiceChime').checked = !!c.voice.chimeOnWake;
     $('voiceWake').checked = !!c.voice.wakeWord.enabled;
     $('voicePhrase').value = c.voice.wakeWord.phrase || '';
@@ -375,24 +445,91 @@ async function loadStatus(forceForm = false) {
     $('voiceGamepad').value = c.voice.pushToTalk.gamepadButton || 'R3';
     $('voiceFollowUp').value = c.voice.followUpWindowSeconds;
 
+    $('asrProvider').value = c.voice.asr?.provider || 'openai';
     $('asrBaseUrl').value = c.voice.asr?.baseUrl || '';
     $('asrModel').value = c.voice.asr?.model || '';
+    $('asrAppId').value = c.voice.asr?.appId || '';
     $('asrApiKey').value = '';
     $('asrApiKey').placeholder = c.voice.asr?.hasApiKey ? '已保存密钥（留空保持不变）' : '填写 ASR API Key（本地服务可留空）';
 
-    $('ttsProvider').value = c.voice.tts?.provider || 'system';
+    $('ttsProvider').value = c.voice.tts?.provider || 'edge';
+    $('ttsEdgeVoice').value = c.voice.tts?.edgeVoice || 'zh-CN-XiaoxiaoNeural';
     $('ttsFormat').value = c.voice.tts?.format || 'mp3';
     $('ttsSpeed').value = c.voice.tts?.speed ?? 1.0;
+    $('ttsDoubaoVer').value = c.voice.tts?.doubaoApiVersion || 'v1';
+    $('ttsAppId').value = c.voice.tts?.appId || '';
+    $('ttsCluster').value = c.voice.tts?.cluster || 'volcano_tts';
+    $('ttsResourceId').value = c.voice.tts?.resourceId || 'seed-tts-2.0';
     $('ttsBaseUrl').value = c.voice.tts?.baseUrl || '';
     $('ttsModel').value = c.voice.tts?.model || '';
     $('ttsVoice').value = c.voice.tts?.voice || '';
+    $('ttsSendInstructions').checked = !!c.voice.tts?.sendInstructions;
+    $('ttsFallbackSystem').checked = c.voice.tts?.fallbackToSystem !== false;
     $('ttsApiKey').value = '';
-    $('ttsApiKey').placeholder = c.voice.tts?.hasApiKey ? '已保存密钥（留空保持不变）' : '填写 TTS API Key';
+    $('ttsApiKey').placeholder = c.voice.tts?.hasApiKey ? '已保存密钥（留空保持不变）' : '填写 TTS API Key / Token';
+    syncProviderVisibility();
   }
 }
 
+function syncProviderVisibility() {
+  const tp = $('ttsProvider').value;
+  $('ttsEdgeSection').style.display = tp === 'edge' ? '' : 'none';
+  $('ttsDoubaoSection').style.display = tp === 'doubao' ? '' : 'none';
+  $('ttsCloudSection').style.display = (tp === 'edge' || tp === 'system') ? 'none' : '';
+  $('ttsFormatWrap').style.display = (tp === 'edge' || tp === 'system') ? 'none' : '';
+  $('ttsModelWrap').style.display = tp === 'doubao' ? 'none' : '';
+  $('ttsInstructWrap').style.display = tp === 'openai' ? '' : 'none';
+  const ap = $('asrProvider').value;
+  $('asrAppIdWrap').style.display = ap === 'doubao' ? '' : 'none';
+}
+$('ttsProvider').onchange = syncProviderVisibility;
+$('asrProvider').onchange = syncProviderVisibility;
+
 $('refreshBtn').onclick = () => loadStatus(true);
+$('presetEdge').onclick = () => {
+  $('ttsProvider').value = 'edge';
+  $('ttsEdgeVoice').value = 'zh-CN-XiaoxiaoNeural';
+  syncProviderVisibility();
+  $('saveMsg').style.color = 'var(--accent)';
+  $('saveMsg').textContent = '已切换微软 Edge 免费神经语音（晓晓，零 API Key），点保存后即可直接试听！';
+};
+$('presetDoubaoV1').onclick = () => {
+  $('ttsProvider').value = 'doubao';
+  $('ttsDoubaoVer').value = 'v1';
+  $('ttsCluster').value = 'volcano_tts';
+  $('ttsBaseUrl').value = '';
+  $('ttsFormat').value = 'mp3';
+  $('ttsVoice').value = 'zh_female_shuangkuaisisi_moon_bigtts';
+  syncProviderVisibility();
+  $('saveMsg').style.color = 'var(--warn)';
+  $('saveMsg').textContent = '已填入豆包 TTS V1 多情感参数（补全 AppID 和 Access Token 后点保存）';
+};
+$('presetDoubaoV3').onclick = () => {
+  $('ttsProvider').value = 'doubao';
+  $('ttsDoubaoVer').value = 'v3';
+  $('ttsResourceId').value = 'seed-tts-2.0';
+  $('ttsBaseUrl').value = '';
+  $('ttsFormat').value = 'mp3';
+  $('ttsVoice').value = 'zh_female_shuangkuaisisi_moon_bigtts';
+  syncProviderVisibility();
+  $('saveMsg').style.color = 'var(--warn)';
+  $('saveMsg').textContent = '已填入豆包 TTS V3 (Seed-TTS 2.0) 参数（填入 API Key / AppID 后点保存）';
+};
+$('presetDashscope').onclick = () => {
+  $('asrProvider').value = 'dashscope';
+  $('asrBaseUrl').value = '';
+  $('asrModel').value = 'qwen3-asr-flash';
+  $('ttsProvider').value = 'dashscope';
+  $('ttsBaseUrl').value = '';
+  $('ttsModel').value = 'qwen3-tts-flash';
+  $('ttsVoice').value = 'Cherry';
+  $('ttsFormat').value = 'wav';
+  syncProviderVisibility();
+  $('saveMsg').style.color = 'var(--warn)';
+  $('saveMsg').textContent = '已填入阿里云百炼 Qwen-TTS 参数（填入 DashScope API Key 后点保存）';
+};
 $('presetZhipu').onclick = () => {
+  $('asrProvider').value = 'zhipu';
   $('asrBaseUrl').value = 'https://open.bigmodel.cn/api/paas/v4';
   $('asrModel').value = 'glm-asr-2512';
   $('ttsProvider').value = 'openai';
@@ -400,10 +537,12 @@ $('presetZhipu').onclick = () => {
   $('ttsBaseUrl').value = 'https://open.bigmodel.cn/api/paas/v4';
   $('ttsModel').value = 'glm-tts';
   $('ttsVoice').value = 'tongtong';
+  syncProviderVisibility();
   $('saveMsg').style.color = 'var(--warn)';
   $('saveMsg').textContent = '已填入智谱 BigModel 参数（需填写开放平台标准 API Key，点保存生效）';
 };
 $('presetSilicon').onclick = () => {
+  $('asrProvider').value = 'openai';
   $('asrBaseUrl').value = 'https://api.siliconflow.cn/v1';
   $('asrModel').value = 'FunAudioLLM/SenseVoiceSmall';
   $('ttsProvider').value = 'openai';
@@ -411,20 +550,29 @@ $('presetSilicon').onclick = () => {
   $('ttsBaseUrl').value = 'https://api.siliconflow.cn/v1';
   $('ttsModel').value = 'FunAudioLLM/CosyVoice2-0.5B';
   $('ttsVoice').value = 'FunAudioLLM/CosyVoice2-0.5B:alex';
+  syncProviderVisibility();
   $('saveMsg').style.color = 'var(--warn)';
-  $('saveMsg').textContent = '已填入硅基流动参数（填写 API Key 后点保存生效；也可把 TTS 改回系统语音免费用）';
+  $('saveMsg').textContent = '已填入硅基流动参数（填写 API Key 后点保存生效）';
 };
 $('presetLocal').onclick = () => {
+  $('asrProvider').value = 'openai';
   $('asrBaseUrl').value = 'http://127.0.0.1:8000/v1';
   $('asrModel').value = 'whisper-1';
-  $('ttsProvider').value = 'system';
+  $('ttsProvider').value = 'edge';
+  syncProviderVisibility();
   $('saveMsg').style.color = 'var(--warn)';
-  $('saveMsg').textContent = '已填入本机 Whisper + 系统自带语音参数（无需 API Key，点保存生效）';
+  $('saveMsg').textContent = '已填入本机 Whisper + 微软 Edge 免费神经语音参数（无需 API Key，点保存生效）';
 };
 $('testTtsBtn').onclick = async () => {
-  $('voiceTestMsg').textContent = '正在测试语音播报...';
-  const r = await (await fetch('/api/voice/test-tts', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' })).json();
-  $('voiceTestMsg').textContent = r.ok ? '播报完成 (' + (r.provider || 'system') + ')' : ('播报失败：' + (r.message || '未知错误'));
+  const emo = $('testEmotion').value;
+  $('voiceTestMsg').textContent = '正在合成并试听语音...';
+  const r = await (await fetch('/api/voice/test-tts', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ emotion: emo || null }),
+  })).json();
+  $('voiceTestMsg').textContent = r.ok
+    ? '播报完成 (' + (r.provider || 'edge') + (r.emotion ? ' · ' + r.emotion : '') + (r.fallbackFrom ? ' · 已从 ' + r.fallbackFrom + ' 降级' : '') + ')'
+    : ('播报失败：' + (r.message || '未知错误'));
   loadStatus(false);
 };
 $('stopTtsBtn').onclick = async () => {
@@ -476,7 +624,13 @@ $('saveBtn').onclick = async () => {
     voice: {
       enabled: $('voiceEnabled').checked,
       speakReplies: $('voiceSpeakReplies').checked,
+      streamingTts: $('voiceStreamingTts').checked,
+      linkPersonaVoice: $('voiceLinkPersona').checked,
       chimeOnWake: $('voiceChime').checked,
+      emotion: {
+        enabled: $('voiceEmotionEnabled').checked,
+        intensity: Number($('voiceEmotionIntensity').value),
+      },
       wakeWord: {
         enabled: $('voiceWake').checked,
         phrase: $('voicePhrase').value,
@@ -491,17 +645,26 @@ $('saveBtn').onclick = async () => {
       },
       followUpWindowSeconds: Number($('voiceFollowUp').value),
       asr: {
+        provider: $('asrProvider').value,
         baseUrl: $('asrBaseUrl').value,
         model: $('asrModel').value,
+        appId: $('asrAppId').value,
         apiKey: $('asrApiKey').value === '' ? '__KEEP__' : $('asrApiKey').value,
       },
       tts: {
         provider: $('ttsProvider').value,
+        edgeVoice: $('ttsEdgeVoice').value,
+        doubaoApiVersion: $('ttsDoubaoVer').value,
+        appId: $('ttsAppId').value,
+        cluster: $('ttsCluster').value,
+        resourceId: $('ttsResourceId').value,
         format: $('ttsFormat').value,
         speed: Number($('ttsSpeed').value),
         baseUrl: $('ttsBaseUrl').value,
         model: $('ttsModel').value,
         voice: $('ttsVoice').value,
+        sendInstructions: $('ttsSendInstructions').checked,
+        fallbackToSystem: $('ttsFallbackSystem').checked,
         apiKey: $('ttsApiKey').value === '' ? '__KEEP__' : $('ttsApiKey').value,
       },
     },
@@ -572,7 +735,9 @@ export function startStatusPanel(runtime, { host = '127.0.0.1', port = 8766 } = 
           jsonResponse(res, 503, { ok: false, message: '语音控制器未初始化' })
           return
         }
-        const out = await runtime.voiceController.testSpeak(body?.text || undefined)
+        const out = await runtime.voiceController.testSpeak(body?.text || undefined, {
+          emotion: body?.emotion || null,
+        })
         jsonResponse(res, out.ok ? 200 : 400, out)
         return
       }

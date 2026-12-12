@@ -1,6 +1,6 @@
 {
   "name": "dsh-stardew-partner",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "DeepSeek Harness (dsh) plugin for Stardew Valley companion: StarDojo observation, SQLite memory & SL rollback, Wiki search, live temperature control, and status/config dashboard.",
   "type": "module",
   "main": "./src/index.mjs",
@@ -20,7 +20,7 @@
   "scripts": {
     "start": "node scripts/run_dsh.mjs",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check src/index.mjs && node --check src/preset.mjs && node --check src/runtime-registry.mjs && node --check src/config.mjs && node --check src/domain.mjs && node --check src/game-source.mjs && node --check src/wiki-source.mjs && node --check src/store.mjs && node --check src/tools.mjs && node --check src/companion-loop.mjs && node --check src/memory-extractor.mjs && node --check src/status-panel.mjs && node --check src/voice/wav.mjs && node --check src/voice/asr-client.mjs && node --check src/voice/tts-player.mjs && node --check src/voice/voice-controller.mjs && node --check scripts/run_dsh.mjs",
+    "check": "node --check src/index.mjs && node --check src/preset.mjs && node --check src/runtime-registry.mjs && node --check src/config.mjs && node --check src/domain.mjs && node --check src/game-source.mjs && node --check src/wiki-source.mjs && node --check src/store.mjs && node --check src/tools.mjs && node --check src/companion-loop.mjs && node --check src/memory-extractor.mjs && node --check src/status-panel.mjs && node --check src/voice/wav.mjs && node --check src/voice/emotion.mjs && node --check src/voice/edge-tts.mjs && node --check src/voice/asr-providers.mjs && node --check src/voice/asr-client.mjs && node --check src/voice/tts-providers.mjs && node --check src/voice/stream-speaker.mjs && node --check src/voice/tts-player.mjs && node --check src/voice/voice-controller.mjs && node --check scripts/run_dsh.mjs",
     "package:windows": "node scripts/package_windows.mjs"
   },
   "keywords": [

@@ -57,16 +57,18 @@
 
 ---
 
-## 三、后续可选增强（三期方向，待二期 `v0.4.0` Windows 实测跑稳后推进）
-1. **TTS 动态情绪与语气联动（语音沉浸感核心）**
-   - 结合游戏实时状态/事件（如矿洞残血、临近凌晨 2 点 → `urgent`；钓到大鱼、节日、升级、大丰收 → `excited`；睡前、雨天闲聊 → `gentle` 等）与/或 LLM 对话语境情绪信号，动态切换每轮语音播报的情绪与语速；
-   - 建立统一的情绪映射适配层：对支持自然语言指令的模型（如 OpenAI `gpt-4o-mini-tts` / CosyVoice2）映射为 `instructions`；对支持情感标签的模型（如豆包 TTS）映射为 `emotion` 枚举与强度；对不支持的引擎（如 Windows `system` TTS）自动降级忽略；
-   - 避免情绪标签污染 DSH 聊天界面原始文本（优先采用基于游戏事件的无侵入推断，或不破坏阅读体验的极简方式）。
-2. **多厂商 ASR / TTS 协议可扩展适配层（按配置切换）**
-   - 抽象统一的 ASR / TTS Provider 协议接口，通过 `config.json` / 配置面板中的 `provider`（及对应协议参数）自由切换不同厂商实现，而无需改动上层 `VoiceController` 状态机；
-   - 支持按需扩展非 OpenAI 标准协议的各主流厂商与本地引擎：如 OpenAI 兼容协议、智谱 BigModel（`glm-asr` / `glm-tts`）、火山引擎/豆包语音大模型（WebSocket/HTTP 专属协议与多情感标签）、阿里云百炼/DashScope（CosyVoice / Paraformer）、讯飞、Azure/Edge-TTS 以及本地语音服务。
-3. **三期语音沉浸感关联扩展（备选）**
-   - **流式分句 TTS 播报**：边生成边按标点切句合成播放，降低首字发声延迟；
-   - **搭子人设预设**：风格 Prompt + 音色 + 默认情绪一键切换。
-4. **StarDojo C# Mod 轻量化源码改造**（独立 C# SMAPI 工程）：挂钩 SMAPI `Warped` / `MenuChanged` / `TimeChanged` / `DayStarted` 推送至 `/api/game-event`，按需关闭默认截图载荷以进一步降低游戏内传输开销。
-5. **可选独立本地离线 KWS（Sherpa-ONNX 守护进程）**：如需在无本地 Whisper 服务时也实现零云端 ASR 的纯本地唤醒词检测，可作为可选独立侧车接入现有 `VoiceController`。
+## 三、三期已落地能力（`v0.5.0`，2026-12-12）
+1. **可插拔多厂商 ASR / TTS 协议适配层（`src/voice/tts-providers.mjs` & `asr-providers.mjs`）**
+   - TTS 原生支持按配置切换：`edge`（纯 Node 24 零依赖微软 Edge V2 免费神经语音，替代系统人机声作为默认首选）、`doubao`（火山引擎豆包 V1 & V3 HTTP，支持原生 `emotion` / `emotion_scale`）、`dashscope`（阿里云百炼 Qwen-TTS & CosyVoice HTTP REST）、`openai`（OpenAI `gpt-4o-mini-tts` 含 `instructions` / 硅基流动 / 智谱 `glm-tts` / 本地服务）及 `system` 离线兜底；
+   - ASR 原生支持按配置切换：`openai` / `zhipu` / `dashscope` / `doubao` Flash ASR。
+2. **TTS 动态情绪与语气联动（`src/voice/emotion.mjs`）**
+   - 基于游戏实时状态（凌晨 0:30+、矿洞低血、雨夜）与回复语境无侵入推断 6 类标准情绪（`neutral` / `excited` / `urgent` / `gentle` / `playful` / `serious`），自动映射至豆包情感枚举、OpenAI/百炼自然语言指令、Edge 韵律微调或系统语速平滑降级，零污染 DSH 聊天记录。
+3. **流式分句低延迟播报与人设音色联动（`src/voice/stream-speaker.mjs`）**
+   - `SentenceChunker` 接入 `agent/assistant-stream` 增量流式切句，配合 `TtsPlayer` 并发预合成队列显著降低首字发声延迟；PTT 按下立即清空队列打断；4 套搭子风格预设支持联动推荐神经音色与默认情绪。
+
+---
+
+## 四、后续可选演进（四期方向）
+1. **StarDojo C# Mod 轻量化源码改造**（独立 C# SMAPI 工程）：挂钩 SMAPI `Warped` / `MenuChanged` / `TimeChanged` / `DayStarted` 推送至 `/api/game-event`，按需关闭默认截图载荷以进一步降低游戏内传输开销。
+2. **更多 TTS/ASR 厂商扩展**：借助现有 `registerTtsProvider` / `registerAsrProvider` 注册表，按需接入 MiniMax 海螺 Speech-02、讯飞 WebSocket、本地 GPT-SoVITS / Fish-Speech 专属协议等。
+3. **可选独立本地离线 KWS（Sherpa-ONNX 守护进程）**：如需纯离线唤醒词检测，可作为独立侧车接入现有 `VoiceController`。

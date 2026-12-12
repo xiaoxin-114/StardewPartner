@@ -15,18 +15,26 @@ export const DEFAULT_JUDGE_PROMPT =
 export const PERSONA_STYLE_PRESETS = Object.freeze({
   casual: {
     label: '随和搭子（默认）',
+    edgeVoice: 'zh-CN-XiaoxiaoNeural',
+    defaultEmotion: 'neutral',
     prompt: '风格定位：轻松自然的熟人连麦搭子。说话接地气、有温度、不端着，顺手帮查资料、记提醒，偶尔自然接一句游戏里的趣事或小关心，不啰嗦也不过度煽情。',
   },
   warm: {
     label: '温柔老玩家',
+    edgeVoice: 'zh-CN-XiaoyiNeural',
+    defaultEmotion: 'gentle',
     prompt: '风格定位：耐心温和的星露谷老玩家。语气柔和偏鼓励，照顾玩家节奏；哪怕对方问很基础的机制也耐着性子用大白话讲透，不催促、不嫌烦。',
   },
   banter: {
     label: '吐槽损友',
+    edgeVoice: 'zh-CN-YunxiNeural',
+    defaultEmotion: 'playful',
     prompt: '风格定位：嘴毒心热的铁杆损友。可以开无伤大雅的小玩笑、轻轻吐槽（比如快凌晨两点还在下矿、又忘带水壶），但给攻略、算账和设提醒依然靠谱不误事，绝不人身攻击。',
   },
   concise: {
     label: '干练速通党',
+    edgeVoice: 'zh-CN-YunyangNeural',
+    defaultEmotion: 'serious',
     prompt: '风格定位：高效率硬核搭子。直奔主题给最优解、关键数值和下一步动作，省去多余寒暄，每轮尽量 1~2 句说完重点。',
   },
 })
@@ -89,13 +97,23 @@ export const DEFAULT_CONFIG = Object.freeze({
     host: '127.0.0.1',
     port: 8766,
   },
-  /** Phase 2 host-native voice pipeline: dual-trigger fallback with independent toggles. */
+  /** Phase 2/3 host-native voice pipeline: dual-trigger fallback, streaming TTS, multi-vendor ASR/TTS & dynamic emotion. */
   voice: {
     enabled: false,
     /** Automatically speak stardew-partner replies & proactive reminders through TTS. */
     speakReplies: true,
+    /** Stream sentences incrementally to TTS as LLM tokens arrive (lower first-audio latency). */
+    streamingTts: true,
+    /** Automatically couple Edge neural voice & default emotion with active companion personaStyle. */
+    linkPersonaVoice: false,
     /** Play a subtle chime beep when wake word activates listening. */
     chimeOnWake: true,
+    emotion: {
+      /** Dynamically infer speech emotion from live game state & reply text without altering chat text. */
+      enabled: true,
+      /** Emotion expressiveness intensity (0.4 ~ 1.5). */
+      intensity: 1.0,
+    },
     wakeWord: {
       enabled: true,
       phrase: '小星',
@@ -115,22 +133,40 @@ export const DEFAULT_CONFIG = Object.freeze({
     },
     followUpWindowSeconds: 15,
     asr: {
+      /** 'openai' | 'zhipu' | 'dashscope' | 'doubao' */
+      provider: 'openai',
       /** OpenAI-compatible transcription endpoint base URL, e.g. https://api.siliconflow.cn/v1 or http://127.0.0.1:8000/v1 */
       baseUrl: '',
       apiKey: '',
+      appId: '',
+      resourceId: '',
       model: 'FunAudioLLM/SenseVoiceSmall',
       language: 'zh',
       timeoutMs: 15000,
     },
     tts: {
-      /** 'system' (Windows built-in SpeechSynthesizer / macOS say, zero-config) | 'openai' (OpenAI-compatible /audio/speech) */
-      provider: 'system',
+      /** 'edge' (free neural, zero-key) | 'doubao' | 'dashscope' | 'openai' | 'system' */
+      provider: 'edge',
+      /** Edge Neural voice id when provider='edge'. */
+      edgeVoice: 'zh-CN-XiaoxiaoNeural',
       baseUrl: '',
       apiKey: '',
+      /** Volcengine Doubao AppID (required for V1; optional header for V3). */
+      appId: '',
+      /** Volcengine Doubao V1 cluster (default volcano_tts). */
+      cluster: 'volcano_tts',
+      /** Volcengine Doubao V3 Resource-Id (default seed-tts-2.0). */
+      resourceId: 'seed-tts-2.0',
+      /** Volcengine Doubao HTTP protocol version: 'v1' | 'v3'. */
+      doubaoApiVersion: 'v1',
       model: 'FunAudioLLM/CosyVoice2-0.5B',
       voice: 'FunAudioLLM/CosyVoice2-0.5B:alex',
       format: 'mp3',
       speed: 1.0,
+      /** Force sending OpenAI-style `instructions` field for custom compatible endpoints. */
+      sendInstructions: false,
+      /** Automatically fall back to local OS system speech if network/cloud TTS fails. */
+      fallbackToSystem: true,
       timeoutMs: 20000,
     },
   },
@@ -204,6 +240,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   const memIn = isPlainObject(src.memory) ? src.memory : {}
   const panelIn = isPlainObject(src.panel) ? src.panel : {}
   const voiceIn = isPlainObject(src.voice) ? src.voice : {}
+  const emoIn = isPlainObject(voiceIn.emotion) ? voiceIn.emotion : {}
   const wakeIn = isPlainObject(voiceIn.wakeWord) ? voiceIn.wakeWord : {}
   const pttIn = isPlainObject(voiceIn.pushToTalk) ? voiceIn.pushToTalk : {}
   const asrIn = isPlainObject(voiceIn.asr) ? voiceIn.asr : {}
@@ -289,15 +326,29 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     throw new Error('开启语音时，特定词唤醒与按键按住说至少需要保留一种触发方式')
   }
 
-  const ttsProviderRaw = readStr(ttsIn.provider, base.voice.tts.provider, 20).toLowerCase()
-  const ttsProvider = ttsProviderRaw === 'openai' ? 'openai' : 'system'
+  const asrProviderRaw = readStr(asrIn.provider, base.voice.asr.provider, 24).toLowerCase()
+  const asrProvider = ['openai', 'zhipu', 'dashscope', 'doubao'].includes(asrProviderRaw) ? asrProviderRaw : 'openai'
+
+  const ttsProviderRaw = readStr(ttsIn.provider, base.voice.tts.provider, 24).toLowerCase()
+  const ttsProvider = ['edge', 'doubao', 'dashscope', 'openai', 'system'].includes(ttsProviderRaw) ? ttsProviderRaw : 'edge'
   const ttsFormatRaw = readStr(ttsIn.format, base.voice.tts.format, 10).toLowerCase()
   const ttsFormat = ['mp3', 'wav'].includes(ttsFormatRaw) ? ttsFormatRaw : 'mp3'
+  const doubaoVerRaw = readStr(ttsIn.doubaoApiVersion, base.voice.tts.doubaoApiVersion, 8).toLowerCase()
+  const doubaoApiVersion = doubaoVerRaw === 'v3' ? 'v3' : 'v1'
 
   const voice = {
     enabled: voiceEnabled,
     speakReplies: readBool(voiceIn.speakReplies, base.voice.speakReplies),
+    streamingTts: readBool(voiceIn.streamingTts, base.voice.streamingTts),
+    linkPersonaVoice: readBool(voiceIn.linkPersonaVoice, base.voice.linkPersonaVoice),
     chimeOnWake: readBool(voiceIn.chimeOnWake, base.voice.chimeOnWake),
+    emotion: {
+      enabled: readBool(emoIn.enabled, base.voice.emotion.enabled),
+      intensity: clampFinite(
+        emoIn.intensity !== undefined ? emoIn.intensity : base.voice.emotion.intensity,
+        0.4, 1.5, base.voice.emotion.intensity,
+      ),
+    },
     wakeWord: {
       enabled: wakeEnabled,
       phrase: readStr(wakeIn.phrase, base.voice.wakeWord.phrase, 40) || '小星',
@@ -327,8 +378,11 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
       0, 120, base.voice.followUpWindowSeconds, { integer: true },
     ),
     asr: {
+      provider: asrProvider,
       baseUrl: readStr(asrIn.baseUrl, base.voice.asr.baseUrl, 300),
       apiKey: readSecret(asrIn.apiKey, base.voice.asr.apiKey),
+      appId: readStr(asrIn.appId, base.voice.asr.appId, 120),
+      resourceId: readStr(asrIn.resourceId, base.voice.asr.resourceId, 120),
       model: readStr(asrIn.model, base.voice.asr.model, 120) || 'FunAudioLLM/SenseVoiceSmall',
       language: readStr(asrIn.language, base.voice.asr.language, 16) || 'zh',
       timeoutMs: clampFinite(
@@ -338,8 +392,13 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     },
     tts: {
       provider: ttsProvider,
+      edgeVoice: readStr(ttsIn.edgeVoice, base.voice.tts.edgeVoice, 120) || 'zh-CN-XiaoxiaoNeural',
       baseUrl: readStr(ttsIn.baseUrl, base.voice.tts.baseUrl, 300),
       apiKey: readSecret(ttsIn.apiKey, base.voice.tts.apiKey),
+      appId: readStr(ttsIn.appId, base.voice.tts.appId, 120),
+      cluster: readStr(ttsIn.cluster, base.voice.tts.cluster, 120) || 'volcano_tts',
+      resourceId: readStr(ttsIn.resourceId, base.voice.tts.resourceId, 120) || 'seed-tts-2.0',
+      doubaoApiVersion,
       model: readStr(ttsIn.model, base.voice.tts.model, 120) || 'FunAudioLLM/CosyVoice2-0.5B',
       voice: readStr(ttsIn.voice, base.voice.tts.voice, 120) || 'FunAudioLLM/CosyVoice2-0.5B:alex',
       format: ttsFormat,
@@ -347,6 +406,8 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
         ttsIn.speed !== undefined ? ttsIn.speed : base.voice.tts.speed,
         0.5, 2.0, base.voice.tts.speed,
       ),
+      sendInstructions: readBool(ttsIn.sendInstructions, base.voice.tts.sendInstructions),
+      fallbackToSystem: readBool(ttsIn.fallbackToSystem, base.voice.tts.fallbackToSystem),
       timeoutMs: clampFinite(
         ttsIn.timeoutMs !== undefined ? ttsIn.timeoutMs : base.voice.tts.timeoutMs,
         1000, 60000, base.voice.tts.timeoutMs, { integer: true },

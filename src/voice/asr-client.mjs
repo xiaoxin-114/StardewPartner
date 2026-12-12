@@ -1,10 +1,13 @@
 /**
- * OpenAI-compatible Speech-to-Text (`POST /audio/transcriptions`) client.
- * Works with SiliconFlow (SenseVoiceSmall), Zhipu (glm-asr), OpenAI (whisper-1),
- * or any local faster-whisper / whisper.cpp HTTP server. Zero external dependencies.
+ * Multi-provider Speech-to-Text client delegating to the pluggable ASR provider registry.
+ * Supports OpenAI-compatible (SiliconFlow / OpenAI / local Whisper), Zhipu (glm-asr-2512),
+ * Alibaba DashScope, and Volcengine Doubao Flash ASR. Zero external dependencies.
  */
 
+import { getAsrProvider, resolveTranscriptionsUrl } from './asr-providers.mjs'
 import { encodePcm16ToWav } from './wav.mjs'
+
+export { resolveTranscriptionsUrl }
 
 export class AsrError extends Error {
   constructor(code, message) {
@@ -12,15 +15,6 @@ export class AsrError extends Error {
     this.name = 'AsrError'
     this.code = code
   }
-}
-
-export function resolveTranscriptionsUrl(baseUrl) {
-  const clean = String(baseUrl || '').trim().replace(/\/+$/, '')
-  if (!clean) {
-    throw new AsrError('not_configured', '尚未配置语音识别（ASR）的 Base URL，请先在状态面板中填写。')
-  }
-  if (/\/audio\/transcriptions$/i.test(clean)) return clean
-  return `${clean}/audio/transcriptions`
 }
 
 export class AsrClient {
@@ -37,46 +31,18 @@ export class AsrClient {
   }
 
   async transcribeWav(wavBuffer, asrConfig) {
-    const endpoint = resolveTranscriptionsUrl(asrConfig?.baseUrl)
-    const isZhipu = /bigmodel\.cn/i.test(endpoint)
-    const form = new FormData()
-    form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'utterance.wav')
-    form.append('model', asrConfig?.model || (isZhipu ? 'glm-asr-2512' : 'FunAudioLLM/SenseVoiceSmall'))
-    if (isZhipu) {
-      form.append('stream', 'false')
-    } else {
-      if (asrConfig?.language) {
-        form.append('language', asrConfig.language)
-      }
-      form.append('response_format', 'json')
-    }
-
-    const headers = {}
-    if (asrConfig?.apiKey) {
-      headers.Authorization = `Bearer ${asrConfig.apiKey}`
-    }
-
-    let resp
+    const provider = getAsrProvider(asrConfig?.provider || 'openai')
     try {
-      resp = await this.fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: form,
-        signal: AbortSignal.timeout(asrConfig?.timeoutMs || 15000),
+      return await provider.transcribe({
+        wavBuffer,
+        asrConfig: asrConfig || {},
+        fetchImpl: this.fetch,
       })
     } catch (err) {
-      throw new AsrError('network_error', `语音识别请求失败：${err?.message || 'timeout'}`)
-    }
-
-    const rawText = await resp.text()
-    if (!resp.ok) {
-      throw new AsrError('http_error', `语音识别接口返回 HTTP ${resp.status}：${rawText.slice(0, 180)}`)
-    }
-    try {
-      const parsed = JSON.parse(rawText)
-      return String(parsed?.text || '').trim()
-    } catch {
-      return rawText.trim()
+      if (err instanceof AsrError) throw err
+      const msg = err?.message || '语音识别失败'
+      const code = msg.includes('尚未配置') ? 'not_configured' : (msg.includes('HTTP') ? 'http_error' : 'network_error')
+      throw new AsrError(code, msg)
     }
   }
 }

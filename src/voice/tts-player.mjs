@@ -1,7 +1,13 @@
 /**
- * Dual-provider Host TTS Player with instant barge-in cancellation (`stop()`).
- * - provider='system': Built-in Windows System.Speech (PowerShell) or macOS `say` (zero API key!)
- * - provider='openai': OpenAI-compatible `POST {baseUrl}/audio/speech` + native playback
+ * Multi-Provider Host TTS Player with parallel sentence pre-fetching,
+ * dynamic emotion adaptation, instant barge-in (`stop()`), and optional offline fallback (Phase 3).
+ *
+ * Supported providers via pluggable registry (`tts-providers.mjs`):
+ *   - 'edge'      : Microsoft Edge Neural TTS (free, zero API key, zh-CN neural voices)
+ *   - 'doubao'    : Volcengine Doubao Seed-TTS (V1 & V3 HTTP, native multi-emotion tags)
+ *   - 'dashscope' : Alibaba Cloud Bailian / DashScope (Qwen-TTS & CosyVoice REST)
+ *   - 'openai'    : OpenAI / SiliconFlow / Zhipu / Local OpenAI-compatible `/audio/speech`
+ *   - 'system'    : Offline OS fallback (Windows System.Speech / macOS say)
  */
 
 import { spawn } from 'node:child_process'
@@ -9,14 +15,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { mapEmotionForProvider } from './emotion.mjs'
+import { getTtsProvider, resolveOpenAiSpeechUrl } from './tts-providers.mjs'
 import { sanitizeSpeechText } from './wav.mjs'
 
-export function resolveSpeechUrl(baseUrl) {
-  const clean = String(baseUrl || '').trim().replace(/\/+$/, '')
-  if (!clean) throw new Error('使用 OpenAI 兼容 TTS 时必须填写 TTS Base URL')
-  if (/\/audio\/speech$/i.test(clean)) return clean
-  return `${clean}/audio/speech`
-}
+export const resolveSpeechUrl = resolveOpenAiSpeechUrl
 
 function runCommandWithCancel(bin, args, { env = process.env, signal } = {}) {
   return new Promise((resolve, reject) => {
@@ -60,21 +63,28 @@ export class TtsPlayer {
     this.fetch = fetchImpl
     this.tmpDir = tmpDir || path.join(os.tmpdir(), 'stardew-partner-tts')
     this.platform = platform
-    this._currentAbort = null
+    this._epoch = 0
+    this._activeAbort = null
+    this._inFlightSyntheses = new Set()
     this._speaking = false
-    this._queue = Promise.resolve()
+    this._playQueue = Promise.resolve()
   }
 
   get isSpeaking() {
     return this._speaking
   }
 
-  /** Immediately stop any ongoing speech playback (used for barge-in). */
+  /** Immediately stop ongoing speech AND cancel all queued/pre-fetching sentences (barge-in). */
   stop() {
-    if (this._currentAbort) {
-      this._currentAbort.abort()
-      this._currentAbort = null
+    this._epoch += 1
+    if (this._activeAbort) {
+      this._activeAbort.abort()
+      this._activeAbort = null
     }
+    for (const ctrl of this._inFlightSyntheses) {
+      try { ctrl.abort() } catch { /* ignore */ }
+    }
+    this._inFlightSyntheses.clear()
     this._speaking = false
   }
 
@@ -92,34 +102,98 @@ export class TtsPlayer {
     }
   }
 
-  /** Enqueue spoken output; returns once playback finishes or is aborted. */
-  speak(rawText, ttsConfig = {}) {
+  /**
+   * Enqueue a sentence for synthesis & playback.
+   * Non-system providers begin synthesizing IMMEDIATELY (pre-fetching in parallel while
+   * earlier sentences are still playing) and play back strictly in FIFO order!
+   */
+  speak(rawText, ttsConfig = {}, { emotion = 'neutral', emotionEnabled = true } = {}) {
     const text = sanitizeSpeechText(rawText)
-    if (!text) return Promise.resolve({ spoken: false, aborted: false })
+    if (!text) return Promise.resolve({ spoken: false, aborted: false, provider: ttsConfig?.provider || 'edge' })
 
-    const run = async () => {
-      const controller = new AbortController()
-      this._currentAbort = controller
+    const myEpoch = this._epoch
+    const providerId = String(ttsConfig?.provider || 'edge').toLowerCase()
+    const adapter = getTtsProvider(providerId)
+
+    // Kick off synthesis immediately for network providers so sentence N+1 pre-fetches during sentence N playback
+    let synthPromise = null
+    let synthController = null
+    if (!adapter.isSystem) {
+      synthController = new AbortController()
+      this._inFlightSyntheses.add(synthController)
+      synthPromise = adapter.synthesize({
+        text,
+        ttsConfig,
+        emotion,
+        emotionEnabled,
+        signal: synthController.signal,
+        fetchImpl: this.fetch,
+      }).then(
+        res => ({ ok: true, res }),
+        err => ({ ok: false, err }),
+      ).finally(() => {
+        this._inFlightSyntheses.delete(synthController)
+      })
+    }
+
+    const runPlayback = async () => {
+      if (myEpoch !== this._epoch) {
+        return { spoken: false, aborted: true, provider: providerId }
+      }
+      const playController = new AbortController()
+      this._activeAbort = playController
       this._speaking = true
       try {
-        if (ttsConfig.provider === 'openai' && ttsConfig.baseUrl) {
-          return await this._speakOpenAi(text, ttsConfig, controller.signal)
+        if (adapter.isSystem) {
+          return await this._speakSystem(text, ttsConfig, playController.signal, { emotion, emotionEnabled })
         }
-        return await this._speakSystem(text, ttsConfig, controller.signal)
+
+        const outcome = await synthPromise
+        if (myEpoch !== this._epoch || playController.signal.aborted) {
+          return { spoken: false, aborted: true, provider: providerId }
+        }
+        if (!outcome.ok) {
+          // Optional graceful offline fallback to OS system voice
+          if (ttsConfig?.fallbackToSystem && this.platform !== 'linux') {
+            const fb = await this._speakSystem(text, ttsConfig, playController.signal, { emotion, emotionEnabled })
+            return {
+              ...fb,
+              fallbackFrom: providerId,
+              fallbackReason: outcome.err?.message || String(outcome.err),
+            }
+          }
+          throw outcome.err
+        }
+
+        const { audio, format, provider } = outcome.res
+        if (!audio || audio.length === 0 || myEpoch !== this._epoch || playController.signal.aborted) {
+          return { spoken: false, aborted: playController.signal.aborted, provider }
+        }
+
+        fs.mkdirSync(this.tmpDir, { recursive: true })
+        const audioFile = path.join(this.tmpDir, `tts-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${format}`)
+        fs.writeFileSync(audioFile, audio)
+        try {
+          const res = await this._playAudioFile(audioFile, format, playController.signal)
+          return { spoken: !res.aborted, aborted: res.aborted, provider, emotion }
+        } finally {
+          try { fs.unlinkSync(audioFile) } catch { /* ignore */ }
+        }
       } finally {
-        if (this._currentAbort === controller) {
-          this._currentAbort = null
+        if (this._activeAbort === playController) {
+          this._activeAbort = null
         }
         this._speaking = false
       }
     }
 
-    this._queue = this._queue.then(run, run)
-    return this._queue
+    this._playQueue = this._playQueue.then(runPlayback, runPlayback)
+    return this._playQueue
   }
 
-  async _speakSystem(text, ttsConfig, signal) {
-    const speed = Number(ttsConfig?.speed) || 1.0
+  async _speakSystem(text, ttsConfig, signal, { emotion = 'neutral', emotionEnabled = true } = {}) {
+    const delta = emotionEnabled ? mapEmotionForProvider('system', emotion).rateDelta : 0
+    const speed = Math.max(0.5, Math.min(2.0, (Number(ttsConfig?.speed) || 1.0) + delta))
     if (this.platform === 'win32') {
       const rate = Math.max(-10, Math.min(10, Math.round((speed - 1.0) * 6)))
       const script = [
@@ -135,53 +209,14 @@ export class TtsPlayer {
         ['-NoProfile', '-NonInteractive', '-Command', script],
         { env: { ...process.env, STARDEW_TTS_TEXT: text }, signal },
       )
-      return { spoken: !res.aborted, aborted: res.aborted, provider: 'system' }
+      return { spoken: !res.aborted, aborted: res.aborted, provider: 'system', emotion }
     }
     if (this.platform === 'darwin') {
       const wpm = Math.max(120, Math.min(360, Math.round(210 * speed)))
       const res = await runCommandWithCancel('say', ['-r', String(wpm), text], { signal })
-      return { spoken: !res.aborted, aborted: res.aborted, provider: 'system' }
+      return { spoken: !res.aborted, aborted: res.aborted, provider: 'system', emotion }
     }
-    return { spoken: false, aborted: false, provider: 'system' }
-  }
-
-  async _speakOpenAi(text, ttsConfig, signal) {
-    const endpoint = resolveSpeechUrl(ttsConfig.baseUrl)
-    const isZhipu = /bigmodel\.cn/i.test(endpoint)
-    const format = (isZhipu || ttsConfig.format === 'wav') ? 'wav' : 'mp3'
-    const headers = { 'Content-Type': 'application/json' }
-    if (ttsConfig.apiKey) headers.Authorization = `Bearer ${ttsConfig.apiKey}`
-
-    const resp = await this.fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: ttsConfig.model || 'FunAudioLLM/CosyVoice2-0.5B',
-        input: text,
-        voice: ttsConfig.voice || 'FunAudioLLM/CosyVoice2-0.5B:alex',
-        response_format: format,
-        speed: Number(ttsConfig.speed) || 1.0,
-      }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(ttsConfig.timeoutMs || 20000)]),
-    })
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => '')
-      throw new Error(`TTS 接口返回 HTTP ${resp.status}：${body.slice(0, 180)}`)
-    }
-    const audioBuf = Buffer.from(await resp.arrayBuffer())
-    if (signal.aborted || audioBuf.length === 0) {
-      return { spoken: false, aborted: signal.aborted, provider: 'openai' }
-    }
-
-    fs.mkdirSync(this.tmpDir, { recursive: true })
-    const audioFile = path.join(this.tmpDir, `tts-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${format}`)
-    fs.writeFileSync(audioFile, audioBuf)
-    try {
-      const res = await this._playAudioFile(audioFile, format, signal)
-      return { spoken: !res.aborted, aborted: res.aborted, provider: 'openai' }
-    } finally {
-      try { fs.unlinkSync(audioFile) } catch { /* ignore */ }
-    }
+    return { spoken: false, aborted: false, provider: 'system', emotion }
   }
 
   async _playAudioFile(filePath, format, signal) {
@@ -194,18 +229,19 @@ export class TtsPlayer {
           { env: { ...process.env, STARDEW_TTS_FILE: filePath }, signal },
         )
       }
-      // MP3 via WPF MediaPlayer (built into Windows Desktop .NET)
+      // MP3 via WPF MediaPlayer (built into Windows Desktop .NET), polling actual playback completion cleanly
       const script = [
         'Add-Type -AssemblyName PresentationCore;',
         '$p = New-Object System.Windows.Media.MediaPlayer;',
         '$p.Open([Uri]::new($env:STARDEW_TTS_FILE));',
         '$p.Play();',
         '$waited = 0;',
-        'while (-not $p.NaturalDuration.HasTimeSpan -and $waited -lt 50) { Start-Sleep -Milliseconds 100; $waited++ };',
+        'while (-not $p.NaturalDuration.HasTimeSpan -and $waited -lt 60) { Start-Sleep -Milliseconds 50; $waited++ };',
         'if ($p.NaturalDuration.HasTimeSpan) {',
-        '  $ms = [int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 150;',
-        '  Start-Sleep -Milliseconds $ms;',
-        '} else { Start-Sleep -Seconds 3 };',
+        '  $dur = $p.NaturalDuration.TimeSpan.TotalMilliseconds;',
+        '  $elapsed = 0;',
+        '  while ($elapsed -lt ($dur + 120)) { Start-Sleep -Milliseconds 60; $elapsed += 60; if ($p.Position.TotalMilliseconds -ge ($dur - 30) -and $elapsed -gt 200) { break } }',
+        '} else { Start-Sleep -Seconds 2 };',
         '$p.Close();',
       ].join(' ')
       return runCommandWithCancel(

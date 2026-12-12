@@ -218,9 +218,13 @@ export function apply(ctx, pluginConfig = {}) {
   })
   runtime.memoryExtractor = memoryExtractor
 
-  // Phase 2: Host-native Voice Controller (Wake Word + Global Keyboard/Gamepad PTT + Follow-up + TTS)
+  // Phase 2/3: Host-native Voice Controller (Multi-Vendor ASR/TTS + Dynamic Emotion + Streaming Sentence Playback)
   const voiceController = new VoiceController({
     configManager,
+    getContext: () => ({
+      gameObservation: runtime._lastObs,
+      personaStyle: configManager.get().chat?.personaStyle || 'casual',
+    }),
     onUserUtterance: async (text) => {
       const agent = await ensureStardewAgent()
       if (!agent) return
@@ -280,12 +284,13 @@ export function apply(ctx, pluginConfig = {}) {
     return patched
   })
 
-  // Capture final assistant replies on `stardew-partner` sessions for TTS playback & async memory extraction.
+  // Capture assistant replies on `stardew-partner` sessions for streaming TTS playback & async memory extraction.
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (!isTrackedStardew(agent) || !frame) return
     const key = `${agent.id}:${frame.attemptId}`
     if (frame.type === 'start') {
       streamBuffers.set(key, { text: '', hasToolCall: false })
+      voiceController.beginStreamTurn(key, { sourceKind: 'reply' })
       return
     }
     if (frame.type === 'chunk') {
@@ -293,10 +298,15 @@ export function apply(ctx, pluginConfig = {}) {
       const ch = frame.chunk
       if (ch?.type === 'text-delta' && typeof ch.text === 'string') {
         buf.text += ch.text
+        if (!buf.hasToolCall) {
+          voiceController.pushStreamDelta(key, ch.text)
+        }
       } else if (ch?.type === 'tool-call-delta') {
         buf.hasToolCall = true
+        voiceController.cancelStreamTurn(key)
       } else if (ch?.type === 'block-end' && ch.block?.type === 'tool-call') {
         buf.hasToolCall = true
+        voiceController.cancelStreamTurn(key)
       }
       streamBuffers.set(key, buf)
       return
@@ -305,9 +315,14 @@ export function apply(ctx, pluginConfig = {}) {
       const buf = streamBuffers.get(key)
       streamBuffers.delete(key)
       const finalText = (buf?.text || '').trim()
-      // Only speak & extract on final user-facing text steps (skip intermediate tool-call-only steps)
-      if (finalText && !buf?.hasToolCall) {
-        void voiceController.speakReply(finalText, { openFollowUp: true })
+      const hasToolCall = Boolean(buf?.hasToolCall)
+      void voiceController.endStreamTurn(key, {
+        hasToolCall,
+        fullText: finalText,
+        openFollowUp: true,
+        sourceKind: 'reply',
+      })
+      if (finalText && !hasToolCall) {
         const lastUser = lastUserTextByAgent.get(String(agent.id)) || ''
         if (lastUser) {
           memoryExtractor.enqueue(lastUser, finalText)

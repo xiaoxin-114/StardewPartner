@@ -23,16 +23,19 @@
 
 ---
 
-## 二期本机免点击语音使用指南
+## 语音陪玩指南（三期多厂商协议 + 动态情绪 + 流式分句）
 
-在 **`http://127.0.0.1:8766/`** 中打开「启用本机免点击语音陪玩」并保存即热生效（Windows 下自动通过系统内置 `winmm.dll` / `user32.dll` / `XInput` 监听麦克风与全局键盘/手柄，游戏全屏同样有效）：
+在 **`http://127.0.0.1:8766/`** 中打开「启用本机语音陪玩」并保存即热生效（Windows 下自动通过系统内置 `winmm.dll` / `user32.dll` / `XInput` 监听麦克风与全局键盘/手柄，游戏全屏同样有效）：
 
-1. **双触发兜底（可独立关闭其中一种）**：
-   - **特定词唤醒（Wake Word）**：本机实时能量 VAD 过滤静音（静音零网络请求），支持一句话唤醒（例如“**小星，我现在有多少钱？**”）或先喊“**小星**”听到提示音后再提问；
-   - **键盘 / 手柄按住说（Push-to-Talk）**：支持右 `Alt` / 鼠标侧键 / 手柄 `R3` / `L3` / `Select` 等全局按键，**播报中按下立刻打断（barge-in）**；
-   - **连续追问窗口**：助手语音回复结束后默认保持 15 秒听筒开启，直接追问无需重复喊唤醒词。
-2. **ASR（语音转文字）**：填写任意 OpenAI Whisper 兼容地址即可（如硅基流动 `https://api.siliconflow.cn/v1` 配 `FunAudioLLM/SenseVoiceSmall`、智谱 `glm-asr`，或本机部署的 `faster-whisper` / `whisper.cpp`）。
-3. **TTS（语音播报）**：默认 `system` 模式直接调用 Windows 内置中文语音（**零配置免费兜底**），也可切为 `openai` 接入硅基流动 CosyVoice / OpenAI TTS / 本机 TTS。助手回复与后台到期提醒会自动语音念出。
+1. **多厂商 TTS 协议（按配置自由切换，彻底告别系统人机声）**：
+   - **微软 Edge 免费神经语音（`edge`，默认推荐，零 API Key）**：内置晓晓 / 晓伊 / 云希 / 云健 / 云扬等高质量中文神经音色，开箱点「测试语音播报」直接能听；
+   - **火山引擎 · 豆包语音大模型（`doubao`）**：同时支持 V1（AppID + Token + Cluster）与 V3（Seed-TTS 2.0），原生透传多情感标签 `emotion` 与强度 `emotion_scale`；
+   - **阿里云百炼 · DashScope（`dashscope`）**：支持 `qwen3-tts-flash` / `qwen-tts` 与 `cosyvoice-v3.5-flash` HTTP REST；
+   - **OpenAI 兼容（`openai`）**：支持 OpenAI `gpt-4o-mini-tts`（透传自然语言语气 `instructions`）、硅基流动 `CosyVoice2`、智谱 `glm-tts`（自动切 `wav`）与本地 Fish-Speech / GPT-SoVITS；
+   - **系统自带语音（`system`）**：作为纯离线兜底（开启「断网自动回退」后云端异常自动降级）。
+2. **游戏状态动态情绪联动（无侵入）**：结合当前实时游戏状态（如凌晨 0:30 后、矿洞残血 → 紧张催促；大丰收/升级 → 开心激动；雨夜闲聊 → 温柔轻声）与搭子风格自动映射各厂商情绪参数，不在 DSH 聊天记录中插入任何多余标签。
+3. **流式分句低延迟播报 + 随时打断**：监听 `agent/assistant-stream` 边生成边按标点切句并**并发预合成**，首句生成完毕立刻发声；播报中按下键盘/手柄按住说按键（如右 `Alt` / 手柄 `R3`）立刻清队列打断（Barge-in）。
+4. **多厂商 ASR（语音转文字）**：支持按配置切换 `openai`（硅基流动 / OpenAI / 本机 Whisper）、`zhipu`（智谱 `glm-asr-2512`）、`dashscope`（百炼）与 `doubao`（豆包 Flash ASR），面板内置一键快捷预设。
 
 ---
 
