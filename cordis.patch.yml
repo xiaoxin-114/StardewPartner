@@ -41,7 +41,7 @@
 
                 {{stardew_persona_addon}}
           - id: stardew-tools
-            name: './src/preset.mjs'
+            name: 'dsh-stardew-partner/preset'
           - id: compaction
             name: cordis:group
             group: true
