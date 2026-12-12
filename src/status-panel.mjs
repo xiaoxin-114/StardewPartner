@@ -79,6 +79,11 @@ const PANEL_HTML = `<!doctype html>
     .msg { font-size:13px; margin-left:6px; }
     code { background:#10141a; padding:1px 5px; border-radius:4px; font-size:12px; }
     hr { border:none; border-top:1px solid var(--border); margin:14px 0; }
+    .logbox { margin-top:10px; max-height:160px; overflow-y:auto; background:#0e1217; border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; line-height:1.5; color:#cdd6e3; }
+    .logbox .ts { color:var(--muted); margin-right:6px; }
+    .logbox .ev { color:var(--accent); margin-right:6px; }
+    .meter { height:6px; background:#0e1217; border:1px solid var(--border); border-radius:4px; overflow:hidden; margin-top:4px; }
+    .meter > div { height:100%; background:var(--accent); transition:width 0.15s; }
   </style>
 </head>
 <body>
@@ -111,6 +116,7 @@ const PANEL_HTML = `<!doctype html>
         <button class="sec" id="simVoiceBtn">模拟触发</button>
       </div>
       <div id="voiceTestMsg" class="sub" style="margin-top:6px"></div>
+      <div class="logbox" id="voiceLogBox"><span class="empty">暂无语音日志（开启语音后自动记录 VAD、ASR 原始识别与唤醒词命中情况）</span></div>
     </section>
   </div>
 
@@ -311,14 +317,22 @@ async function loadStatus(forceForm = false) {
   else if (v.state === 'followup') { vBadge.className = 'badge ok'; vBadge.textContent = '连续追问窗口'; }
   else { vBadge.className = 'badge ok'; vBadge.textContent = '待命中 (' + (v.state || 'standby') + ')'; }
 
+  const pct = Math.min(100, Math.round(((v.current_rms || 0) / Math.max(0.05, (v.effective_threshold || 0.02) * 3)) * 100));
   const vRows = [
     ['触发模式', (v.wake_word_enabled ? '唤醒词「' + esc(v.wake_phrase) + '」' : '唤醒词关闭') + ' / ' + (v.ptt_enabled ? '按键 ' + esc(v.ptt_hotkey) + ' · 手柄 ' + esc(v.ptt_gamepad) : '按键关闭')],
-    ['硬件状态', '辅助进程: <code>' + (v.helper_running ? '运行中' : '未启动') + '</code> · 麦克风: <code>' + (v.mic_available ? '已就绪' : '未捕获') + '</code>'],
+    ['硬件状态', '辅助进程: <code>' + (v.helper_running ? '运行中' : '未启动') + '</code> · 麦克风: <code>' + (v.mic_available ? '已就绪' : '未捕获') + '</code> (帧 ' + (v.audio_chunks_seen || 0) + ')'],
+    ['实时音量', '当前 <code>' + (v.current_rms ?? 0) + '</code> · 峰值 <code>' + (v.peak_rms ?? 0) + '</code> · 底噪 <code>' + (v.noise_floor ?? 0) + '</code> · 触发线 <code>' + (v.effective_threshold ?? 0) + '</code><div class="meter"><div style="width:' + pct + '%"></div></div>'],
     ['最近识别', v.last_transcript ? esc(v.last_transcript) + ' (' + esc(v.last_triggered_by || '-') + ')' : '-'],
     ['最近播报', v.last_spoken ? esc(v.last_spoken) : '-'],
+    ['日志文件', v.debug_log_path ? '<code>' + esc(v.debug_log_path) + '</code>' : '-'],
     ['异常信息', v.last_error ? '<span style="color:var(--err)">' + esc(v.last_error) + '</span>' : '无'],
   ];
   $('voiceKv').innerHTML = vRows.map(([k, val]) => '<div class="k">' + k + '</div><div>' + val + '</div>').join('');
+  const vLogs = Array.isArray(v.logs) ? v.logs : [];
+  $('voiceLogBox').innerHTML = vLogs.length
+    ? vLogs.slice().reverse().map(l => '<div><span class="ts">[' + esc(l.ts) + ']</span><span class="ev">' + esc(l.event) + '</span>' + esc(l.detail) + '</div>').join('')
+    : '<span class="empty">暂无语音日志（开启语音后自动记录 VAD、ASR 原始识别与唤醒词命中情况）</span>';
+  window.__voiceEnabledLive = !!v.enabled;
 
   renderList($('goalsList'), d.brief?.goals || [], '暂无活跃目标', g =>
     esc(g.title) + (g.constraints?.reserve_gold != null ? ' (留款 ' + g.constraints.reserve_gold + 'G)' : '') + (g.needs_recheck ? ' <b>[待回档确认]</b>' : '')
@@ -504,7 +518,11 @@ $('saveBtn').onclick = async () => {
   }
 };
 loadStatus(true);
-setInterval(() => loadStatus(false), 6000);
+let pollTick = 0;
+setInterval(() => {
+  pollTick++;
+  if (window.__voiceEnabledLive || pollTick % 4 === 0) loadStatus(false);
+}, 1500);
 </script>
 </body>
 </html>`

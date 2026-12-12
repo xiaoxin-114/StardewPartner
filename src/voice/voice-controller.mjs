@@ -10,6 +10,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -21,8 +22,10 @@ import { computePcm16Rms, matchWakeWord, parseWakePhrases } from './wav.mjs'
 const VOICE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const WIN_HELPER_PATH = path.join(VOICE_DIR, 'win-audio-helper.ps1')
 
-const MAX_UTTERANCE_BYTES = 16000 * 2 * 18 // 18s cap per utterance
+const MAX_PTT_BYTES = 16000 * 2 * 18 // 18s cap for push-to-talk
+const MAX_VAD_BYTES = 16000 * 2 * 8 // 8s cap for wake-word VAD so ambient noise never hangs
 const MIN_UTTERANCE_BYTES = 16000 * 2 * 0.35 // 350ms min utterance
+const MAX_LOG_ENTRIES = 25
 
 export class VoiceController {
   constructor({
@@ -47,6 +50,12 @@ export class VoiceController {
     this.lastTriggeredBy = null
     this.lastError = null
     this.lastSpokenText = ''
+    this.currentRms = 0
+    this.peakRms = 0
+    this.noiseFloor = 0.004
+    this._audioChunksSeen = 0
+    this.debugLogPath = configManager?.dataDir ? path.join(configManager.dataDir, 'voice-debug.log') : null
+    this._logs = []
 
     this._helperProc = null
     this._pttActive = false
@@ -81,16 +90,46 @@ export class VoiceController {
     this.state = 'disabled'
   }
 
+  _log(event, detail = '') {
+    const ts = new Date(this.now()).toTimeString().slice(0, 8)
+    const entry = { ts, event, detail: String(detail || '') }
+    this._logs.push(entry)
+    if (this._logs.length > MAX_LOG_ENTRIES) {
+      this._logs.splice(0, this._logs.length - MAX_LOG_ENTRIES)
+    }
+    if (this.debugLogPath) {
+      try {
+        fs.appendFileSync(this.debugLogPath, `[${ts}] ${event}${detail ? `: ${detail}` : ''}\n`, 'utf8')
+      } catch {
+        // best-effort debug log
+      }
+    }
+  }
+
+  _effectiveThresholds(cfg) {
+    const base = cfg.wakeWord.vadThreshold
+    const start = Math.min(0.45, Math.max(base, this.noiseFloor * 2.2))
+    const keep = Math.min(start * 0.85, Math.max(base * 0.65, this.noiseFloor * 1.35))
+    return { start, keep }
+  }
+
   status() {
     const cfg = this.configManager.get().voice
+    const { start } = this._effectiveThresholds(cfg)
     return {
       enabled: cfg.enabled,
       state: this.state,
       platform: this.platform,
       helper_running: this.helperRunning,
       mic_available: this.micAvailable,
+      audio_chunks_seen: this._audioChunksSeen,
+      current_rms: Number(this.currentRms.toFixed(4)),
+      peak_rms: Number(this.peakRms.toFixed(4)),
+      noise_floor: Number(this.noiseFloor.toFixed(4)),
+      effective_threshold: Number(start.toFixed(4)),
       wake_word_enabled: cfg.wakeWord.enabled,
       wake_phrase: cfg.wakeWord.phrase,
+      wake_aliases: cfg.wakeWord.aliases,
       ptt_enabled: cfg.pushToTalk.enabled,
       ptt_hotkey: cfg.pushToTalk.hotkey,
       ptt_gamepad: cfg.pushToTalk.gamepadButton,
@@ -100,6 +139,8 @@ export class VoiceController {
       last_triggered_by: this.lastTriggeredBy,
       last_spoken: this.lastSpokenText,
       last_error: this.lastError,
+      debug_log_path: this.debugLogPath,
+      logs: [...this._logs],
     }
   }
 
@@ -188,6 +229,7 @@ export class VoiceController {
   _handleHelperEvent(msg) {
     if (msg.type === 'ready') {
       this.micAvailable = Boolean(msg.mic)
+      this._log('helper_ready', `mic=${this.micAvailable} vk=${msg.vk} padMask=${msg.padMask}`)
       return
     }
     if (msg.type === 'ptt') {
@@ -257,8 +299,10 @@ export class VoiceController {
     this._pttChunks = []
     this._pttBytes = 0
     if (pcm.length >= MIN_UTTERANCE_BYTES) {
+      this._log('ptt_end', `source=${source} 时长=${(pcm.length / 32000).toFixed(2)}s，开始 ASR 识别`)
       void this.processUtterancePcm(pcm, { source: `ptt:${source}`, requireWakeWord: false })
     } else {
+      this._log('ptt_short', `source=${source} 录音过短(${(pcm.length / 32000).toFixed(2)}s)，已忽略`)
       this.state = 'standby'
     }
   }
@@ -268,8 +312,13 @@ export class VoiceController {
     const cfg = this.configManager.get().voice
     if (!cfg.enabled || !pcmChunk || pcmChunk.length === 0) return
 
+    this._audioChunksSeen += 1
+    const rms = computePcm16Rms(pcmChunk)
+    this.currentRms = rms
+    this.peakRms = Math.max(rms, this.peakRms * 0.96)
+
     if (this._pttActive) {
-      if (this._pttBytes < MAX_UTTERANCE_BYTES) {
+      if (this._pttBytes < MAX_PTT_BYTES) {
         this._pttChunks.push(pcmChunk)
         this._pttBytes += pcmChunk.length
       }
@@ -285,36 +334,43 @@ export class VoiceController {
     const inFollowUp = this._followUpUntilMs > this.now()
     if (!cfg.wakeWord.enabled && !inFollowUp) return
 
-    const rms = computePcm16Rms(pcmChunk)
     const nowMs = this.now()
-    const threshold = cfg.wakeWord.vadThreshold
+    const { start: startThreshold, keep: keepThreshold } = this._effectiveThresholds(cfg)
 
     if (!this._vadSpeaking) {
+      // Smoothly adapt ambient noise floor while idle (ignore loud spikes)
+      if (rms < startThreshold) {
+        const clamped = Math.min(rms, 0.08)
+        this.noiseFloor = this.noiseFloor * 0.94 + clamped * 0.06
+      }
       this._preRollChunks.push(pcmChunk)
       if (this._preRollChunks.length > 3) this._preRollChunks.shift()
 
-      if (rms >= threshold) {
+      if (rms >= startThreshold) {
         this._vadSpeaking = true
         this._vadChunks = [...this._preRollChunks]
         this._vadBytes = this._vadChunks.reduce((acc, b) => acc + b.length, 0)
         this._vadLastVoiceMs = nowMs
         this.state = 'listening_vad'
+        this._log('vad_start', `rms=${rms.toFixed(4)} floor=${this.noiseFloor.toFixed(4)} thr=${startThreshold.toFixed(4)}`)
       }
       return
     }
 
     this._vadChunks.push(pcmChunk)
     this._vadBytes += pcmChunk.length
-    if (rms >= threshold * 0.75) {
+    if (rms >= keepThreshold) {
       this._vadLastVoiceMs = nowMs
     }
 
     const silentLongEnough = nowMs - this._vadLastVoiceMs >= cfg.wakeWord.silenceMs
-    const hitCap = this._vadBytes >= MAX_UTTERANCE_BYTES
+    const hitCap = this._vadBytes >= MAX_VAD_BYTES
     if (silentLongEnough || hitCap) {
       const pcm = Buffer.concat(this._vadChunks)
       this._resetVad()
       if (pcm.length >= MIN_UTTERANCE_BYTES) {
+        const reason = hitCap ? '达到8秒上限' : '停顿判尾'
+        this._log('vad_end', `${reason}，时长=${(pcm.length / 32000).toFixed(2)}s，开始 ASR 识别`)
         void this.processUtterancePcm(pcm, {
           source: inFollowUp ? 'followup' : 'wake_word',
           requireWakeWord: !inFollowUp,
@@ -332,8 +388,10 @@ export class VoiceController {
     try {
       transcript = await this.asr.transcribePcm16(pcmBuffer, cfg.asr)
       this.lastError = null
+      this._log('asr_ok', `[${source}] 「${transcript || '(空)'}」`)
     } catch (err) {
       this.lastError = err?.message || '语音识别失败'
+      this._log('asr_err', `[${source}] ${this.lastError}`)
       this.state = this._followUpUntilMs > this.now() ? 'followup' : 'standby'
       return { handled: false, error: this.lastError }
     }
@@ -362,6 +420,7 @@ export class VoiceController {
       const matched = matchWakeWord(text, phrases)
       if (!matched.matched) {
         this.state = 'standby'
+        this._log('wake_miss', `未命中唤醒词(${phrases.join('/')})：「${text}」`)
         return { handled: false, reason: 'no_wake_word', transcript: text }
       }
       if (cfg.chimeOnWake) {
@@ -369,17 +428,22 @@ export class VoiceController {
       }
       if (matched.wakeOnly) {
         this.lastTriggeredBy = `wake:${matched.phrase}`
+        this._log('wake_hit', `命中「${matched.phrase}」，开启 ${cfg.followUpWindowSeconds}s 追问窗口`)
         this._openFollowUpWindow()
         return { handled: true, wakeOnly: true, phrase: matched.phrase }
       }
       commandText = matched.command
       triggerKind = `wake_oneshot:${matched.phrase}`
+      this._log('wake_oneshot', `命中「${matched.phrase}」-> 发送：「${commandText}」`)
     }
 
     this._clearFollowUp()
     this.lastTriggeredBy = triggerKind
     this.state = 'standby'
     if (typeof this.onUserUtterance === 'function') {
+      if (!triggerKind.startsWith('wake_oneshot:')) {
+        this._log('send_dsh', `[${triggerKind}] 「${commandText}」`)
+      }
       await this.onUserUtterance(commandText, { source: triggerKind, rawTranscript: text })
     }
     return { handled: true, wakeOnly: false, command: commandText, source: triggerKind }

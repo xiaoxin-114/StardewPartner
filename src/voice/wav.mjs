@@ -77,9 +77,9 @@ export function matchWakeWord(transcript, phrases) {
       }
     }
 
-    // Also allow wake word within the first 4 characters (e.g. slight ASR prefix noise)
+    // Also allow wake word within the first 12 characters (e.g. ASR prefix noise / filler words)
     const idx = lowerRaw.indexOf(pLower)
-    if (idx > 0 && idx <= 4) {
+    if (idx > 0 && idx <= 12) {
       const rest = raw.slice(idx + phrase.length).replace(TRAIL_PUNCT_RE, '').trim()
       return { matched: true, wakeOnly: rest.length === 0, phrase, command: rest }
     }

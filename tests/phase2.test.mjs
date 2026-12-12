@@ -208,6 +208,12 @@ test('VoiceController supports wake-word one-shot, two-step follow-up, PTT barge
     assert.equal(sentToDsh.length, 2)
     assert.equal(sentToDsh[1].text, '帮我查一下鸡舍多少钱')
 
+    // 6. Voice diagnostics expose live RMS telemetry, rolling logs, and write voice-debug.log
+    const st = vc.status()
+    assert.ok(st.audio_chunks_seen >= 1)
+    assert.ok(st.logs.length >= 3)
+    assert.ok(fs.existsSync(st.debug_log_path))
+
     vc.dispose()
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })

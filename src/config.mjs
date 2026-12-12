@@ -100,9 +100,9 @@ export const DEFAULT_CONFIG = Object.freeze({
       enabled: true,
       phrase: '小星',
       /** Additional alias phrases separated by comma, e.g. "嘿小星,星露谷". */
-      aliases: '星露谷,小星小星',
-      /** RMS energy threshold (0.005 ~ 0.25) for local VAD speech start. */
-      vadThreshold: 0.025,
+      aliases: '星露谷,小星小星,小新,小兴',
+      /** Base RMS energy threshold (0.003 ~ 0.5) for local VAD speech start. */
+      vadThreshold: 0.015,
       /** Silence duration in ms to finalize an utterance. */
       silenceMs: 900,
       /** Legacy normalized sensitivity field kept for backward compatibility. */
