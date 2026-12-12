@@ -90,8 +90,8 @@ const PANEL_HTML = `<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>星露谷陪玩助手（DSH 插件 · 三期多厂商语音与情绪版）</h1>
-      <div class="sub">实时查看游戏连接、目标/提醒、多厂商语音与情绪状态，保存即热生效。</div>
+      <h1>星露谷陪玩助手（DSH 插件 · 全双工语音与情绪版）</h1>
+      <div class="sub">实时查看游戏连接、目标/提醒、全双工流式语音、LLM 情绪联动与视觉副模型配置，保存即热生效。</div>
     </div>
     <div>
       <button class="sec" id="refreshBtn">刷新状态</button>
@@ -114,6 +114,8 @@ const PANEL_HTML = `<!doctype html>
           <option value="urgent">紧张催促</option>
           <option value="gentle">温柔轻声</option>
           <option value="playful">俏皮调侃</option>
+          <option value="sympathetic">心疼安慰</option>
+          <option value="surprised">惊讶意外</option>
           <option value="serious">冷静干练</option>
         </select>
         <button class="sec" id="testTtsBtn">测试语音播报</button>
@@ -180,7 +182,10 @@ const PANEL_HTML = `<!doctype html>
         <label class="check"><input type="checkbox" id="proEnabled" /> 开启后台主动陪玩插话（复用 DSH 模型）</label>
         <label class="check"><input type="checkbox" id="proQuiet" /> 临时静音主动插话（到期提醒仍会送达）</label>
         <label class="check"><input type="checkbox" id="saveShots" /> 后台保存降采样 PNG 截图</label>
-        <label class="check"><input type="checkbox" id="visionEnabled" /> 开放视觉看图工具（仅视觉模型时开启）</label>
+        <label class="check"><input type="checkbox" id="visionEnabled" /> 开放视觉看图工具（可配下方视觉副模型，主会话保持极速纯文本模型）</label>
+        <label>视觉副模型覆盖（provider/model，留空则由主模型直接看图）
+          <input type="text" id="visionModel" placeholder="例如 zai/glm-4.6v-flash 或 openai/gpt-4o-mini" />
+        </label>
         <label class="check"><input type="checkbox" id="memoryAutoExtract" /> 异步旁路记忆提炼（空闲时自动沉淀偏好）</label>
         <label>主动插话冷却（秒）
           <input type="number" min="10" max="3600" id="proCooldown" />
@@ -194,8 +199,10 @@ const PANEL_HTML = `<!doctype html>
         <div class="sub">免点击本机语音（按键触发优先 / 可选唤醒词，支持流式分句与动态情绪）</div>
         <label class="check"><input type="checkbox" id="voiceEnabled" /> <b>启用本机语音陪玩</b></label>
         <label class="check"><input type="checkbox" id="voiceSpeakReplies" /> 自动语音播报助手回复与到期提醒</label>
-        <label class="check"><input type="checkbox" id="voiceStreamingTts" /> <b>流式分句低延迟播报</b>（边生成边播，显著降低首字延迟）</label>
-        <label class="check"><input type="checkbox" id="voiceEmotionEnabled" /> <b>游戏状态动态情绪联动</b>（残血/凌晨2点紧迫、丰收兴奋、雨夜温柔）</label>
+        <label class="check"><input type="checkbox" id="voiceStreamingTts" /> <b>流式低延迟播报</b>（百炼 WSS 走单连接全双工 PCM 直出，无句间停顿）</label>
+        <label class="check"><input type="checkbox" id="voiceAttachLiveContext" /> <b>语音附带本轮实时状态</b>（问时间/金币/位置/体力直接一轮答出，省一次工具调用）</label>
+        <label class="check"><input type="checkbox" id="voiceEmotionEnabled" /> <b>动态情绪联动</b>（支持 8 类细腻情绪，驱动百炼/豆包/OpenAI/Edge 语气）</label>
+        <label class="check"><input type="checkbox" id="voiceLlmEmotionTag" /> <b>LLM 句首标准情绪标签</b>（由大模型判断语境输出标签，播报前自动剥离）</label>
         <label class="check"><input type="checkbox" id="voiceLinkPersona" /> 随搭子风格自动联动 Edge 神经音色</label>
         <label class="check"><input type="checkbox" id="voiceChime" /> 唤醒成功播放提示音</label>
 
@@ -371,7 +378,7 @@ async function loadStatus(forceForm = false) {
     ['游戏记录', prof ? esc(prof.last_game_clock_text || '未知') + ' · 金币 ' + (prof.last_balance ?? '未知') + 'G' : '-'],
     ['DSH 会话', d.active_session_id ? '<code>' + esc(d.active_session_id) + '</code> (' + (d.dsh_busy ? '忙碌' : '空闲') + ')' : '等待切换到星露谷模式'],
     ['对话与风格', 'style = <code>' + esc(d.config.chat.personaStyle || 'casual') + '</code> · temperature = <code>' + (d.config.chat.temperature ?? '默认') + '</code>' + (d.config.chat.maxTokens ? ', maxTokens = <code>' + d.config.chat.maxTokens + '</code>' : '')],
-    ['二期特性', '视觉工具: <code>' + (d.config.vision?.enabled ? '开' : '关') + '</code> · 记忆提炼: <code>' + (d.config.memory?.autoExtract ? '开' : '关') + '</code> (已提炼 ' + (d.memory_extracted_count || 0) + ')'],
+    ['视觉与记忆', '视觉工具: <code>' + (d.config.vision?.enabled ? (d.config.vision?.model ? '副模型 ' + esc(d.config.vision.model) : '主模型直看') : '关') + '</code> · 记忆提炼: <code>' + (d.config.memory?.autoExtract ? '开' : '关') + '</code> (已提炼 ' + (d.memory_extracted_count || 0) + ')'],
     ['配置文件', '<code>' + esc(d.config_path) + '</code>'],
   ];
   $('statusKv').innerHTML = rows.map(([k, v]) => '<div class="k">' + k + '</div><div>' + v + '</div>').join('');
@@ -387,7 +394,7 @@ async function loadStatus(forceForm = false) {
   const pct = Math.min(100, Math.round(((v.current_rms || 0) / Math.max(0.05, (v.effective_threshold || 0.02) * 3)) * 100));
   const vRows = [
     ['触发模式', (v.ptt_enabled ? '按键 ' + esc(v.ptt_hotkey) + ' · 手柄 ' + esc(v.ptt_gamepad) : '按键关闭') + ' / ' + (v.wake_word_enabled ? '唤醒词「' + esc(v.wake_phrase) + '」' : '唤醒词关闭')],
-    ['TTS & 情绪', '引擎 <code>' + esc(v.tts_provider || 'edge') + '</code> · 流式 <code>' + (v.streaming_tts ? '开' : '关') + '</code> · 情绪 <code>' + esc(v.last_emotion_label || v.last_emotion || '自然') + '</code>' + (v.last_emotion_reason ? ' (' + esc(v.last_emotion_reason) + ')' : '')],
+    ['TTS & 情绪', '引擎 <code>' + esc(v.tts_provider || 'edge') + '</code> · 链路 <code>' + esc(v.playback_mode || (v.streaming_tts ? 'streaming' : 'batch')) + '</code> · 情绪 <code>' + esc(v.last_emotion_label || v.last_emotion || '自然') + '</code>' + (v.last_emotion_reason ? ' (' + esc(v.last_emotion_reason) + ')' : '')],
     ['硬件状态', '辅助进程: <code>' + (v.helper_running ? '运行中' : '未启动') + '</code> · 麦克风: <code>' + (v.mic_available ? '已就绪' : '未捕获') + '</code> (帧 ' + (v.audio_chunks_seen || 0) + ')'],
     ['实时音量', '当前 <code>' + (v.current_rms ?? 0) + '</code> · 峰值 <code>' + (v.peak_rms ?? 0) + '</code> · 底噪 <code>' + (v.noise_floor ?? 0) + '</code> · 触发线 <code>' + (v.effective_threshold ?? 0) + '</code><div class="meter"><div style="width:' + pct + '%"></div></div>'],
     ['最近识别', v.last_transcript ? esc(v.last_transcript) + ' (' + esc(v.last_triggered_by || '-') + ')' : '-'],
@@ -426,6 +433,7 @@ async function loadStatus(forceForm = false) {
     $('proQuiet').checked = !!c.proactive.quiet;
     $('saveShots').checked = !!c.game.saveScreenshots;
     $('visionEnabled').checked = !!c.vision?.enabled;
+    $('visionModel').value = c.vision?.model || '';
     $('memoryAutoExtract').checked = !!c.memory?.autoExtract;
     $('proCooldown').value = c.proactive.cooldownSeconds;
     $('judgeModel').value = c.proactive.judgeModel || '';
@@ -433,7 +441,9 @@ async function loadStatus(forceForm = false) {
     $('voiceEnabled').checked = !!c.voice.enabled;
     $('voiceSpeakReplies').checked = !!c.voice.speakReplies;
     $('voiceStreamingTts').checked = c.voice.streamingTts !== false;
+    $('voiceAttachLiveContext').checked = c.voice.attachLiveContext !== false;
     $('voiceEmotionEnabled').checked = c.voice.emotion?.enabled !== false;
+    $('voiceLlmEmotionTag').checked = c.voice.emotion?.llmTagEnabled !== false;
     $('voiceEmotionIntensity').value = c.voice.emotion?.intensity ?? 1.0;
     $('voiceLinkPersona').checked = !!c.voice.linkPersonaVoice;
     $('voiceChime').checked = !!c.voice.chimeOnWake;
@@ -645,6 +655,7 @@ $('saveBtn').onclick = async () => {
     },
     vision: {
       enabled: $('visionEnabled').checked,
+      model: $('visionModel').value,
     },
     memory: {
       autoExtract: $('memoryAutoExtract').checked,
@@ -653,10 +664,12 @@ $('saveBtn').onclick = async () => {
       enabled: $('voiceEnabled').checked,
       speakReplies: $('voiceSpeakReplies').checked,
       streamingTts: $('voiceStreamingTts').checked,
+      attachLiveContext: $('voiceAttachLiveContext').checked,
       linkPersonaVoice: $('voiceLinkPersona').checked,
       chimeOnWake: $('voiceChime').checked,
       emotion: {
         enabled: $('voiceEmotionEnabled').checked,
+        llmTagEnabled: $('voiceLlmEmotionTag').checked,
         intensity: Number($('voiceEmotionIntensity').value),
       },
       wakeWord: {
@@ -770,7 +783,11 @@ export function startStatusPanel(runtime, { host = '127.0.0.1', port = 8766 } = 
         return
       }
       if (req.method === 'POST' && url.pathname === '/api/voice/stop') {
-        runtime.voiceController?.tts?.stop()
+        if (runtime.voiceController?.stopSpeaking) {
+          runtime.voiceController.stopSpeaking()
+        } else {
+          runtime.voiceController?.tts?.stop()
+        }
         jsonResponse(res, 200, { ok: true })
         return
       }

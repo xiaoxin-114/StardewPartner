@@ -12,7 +12,7 @@ const HARD_SPLIT_RE = /([。！？!?；;\n]+)/u
 const SOFT_SPLIT_RE = /([，,、：:]+)/u
 
 export class SentenceChunker {
-  constructor({ minChars = 6, maxSoftChars = 36 } = {}) {
+  constructor({ minChars = 12, maxSoftChars = 42 } = {}) {
     this.minChars = minChars
     this.maxSoftChars = maxSoftChars
     this._buffer = ''

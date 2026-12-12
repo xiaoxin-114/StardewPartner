@@ -104,6 +104,60 @@ async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverrid
   return text.trim()
 }
 
+async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpec }) {
+  const llm = getOptionalService(ctx, 'llm')
+  if (!llm || typeof llm.stream !== 'function') {
+    throw new Error('当前 DSH 宿主未提供 llm 服务，无法调用视觉副模型。')
+  }
+  const route = parseProviderModel(modelSpec)
+  if (!route) {
+    throw new Error(`视觉副模型格式无效（需要 provider/model，当前为 "${modelSpec}"）。`)
+  }
+  if (!attachment) {
+    throw new Error('当前宿主未提供图片附件存储，无法向视觉副模型发送截图。')
+  }
+
+  let text = ''
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 25000)
+  try {
+    const contextHint = [
+      meta?.location ? `当前地图：${meta.location}` : '',
+      meta?.game_clock ? `游戏时间：${meta.game_clock}` : '',
+    ].filter(Boolean).join('，')
+    const userPrompt = `${contextHint ? `[${contextHint}]\n` : ''}${question}`
+    const stream = llm.stream({
+      provider: route.provider,
+      model: route.model,
+      system: '你是《星露谷物语》游戏画面观察助手。请仔细查看截图，用简洁、客观、口语化的中文直接回答玩家的问题（聚焦布局、建筑、作物、角色附近物体、界面弹窗或数值），控制在 120 字以内，不要编造看不清的细节。',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: userPrompt },
+            { type: 'image', attachment },
+          ],
+        },
+      ],
+      temperature: 0.2,
+      maxTokens: 320,
+      signal: controller.signal,
+    })
+    for await (const chunk of stream) {
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+        text += chunk.text
+      } else if (chunk?.type === 'text-delta' && typeof chunk.delta === 'string') {
+        text += chunk.delta
+      } else if (chunk?.type === 'text' && typeof chunk.text === 'string') {
+        text += chunk.text
+      }
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+  return text.trim() || '截图已查看，但视觉模型未返回有效描述。'
+}
+
 async function runLlmJudge(ctx, runtime, candidate, judgePrompt) {
   const cfg = runtime.configManager.get()
   try {
@@ -218,7 +272,10 @@ export function apply(ctx, pluginConfig = {}) {
   })
   runtime.memoryExtractor = memoryExtractor
 
-  // Phase 2/3: Host-native Voice Controller (Multi-Vendor ASR/TTS + Dynamic Emotion + Streaming Sentence Playback)
+  // Phase 4: Decoupled Vision Sidecar Analyzer (fast text main LLM + on-demand VLM!)
+  runtime.visionAnalyzer = payload => runHostVisionAnalysis(ctx, payload)
+
+  // Phase 2/3/4: Host-native Voice Controller (Full-Duplex WSS + LLM Emotions + Live Context Snapshot)
   const voiceController = new VoiceController({
     configManager,
     getContext: () => ({
@@ -228,7 +285,14 @@ export function apply(ctx, pluginConfig = {}) {
     onUserUtterance: async (text) => {
       const agent = await ensureStardewAgent()
       if (!agent) return
-      const msg = makeBridgeUserMessage(text)
+      let outgoing = text
+      if (configManager.get().voice?.attachLiveContext !== false) {
+        const snapshot = await runtime.getQuickVoiceContextSnapshot().catch(() => '')
+        if (snapshot) {
+          outgoing = `${snapshot}\n${text}`
+        }
+      }
+      const msg = makeBridgeUserMessage(outgoing)
       lastUserTextByAgent.set(String(agent.id), text)
       runtime.lastUserActivityMs = Date.now()
       agent.followup(msg)

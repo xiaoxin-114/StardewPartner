@@ -10,6 +10,7 @@
  *   - 'system'    : Offline OS fallback (Windows System.Speech / macOS say)
  */
 
+import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -18,6 +19,7 @@ import path from 'node:path'
 import { mapEmotionForProvider } from './emotion.mjs'
 import { getTtsProvider, resolveOpenAiSpeechUrl } from './tts-providers.mjs'
 import { sanitizeSpeechText } from './wav.mjs'
+import { WinPlaybackClient } from './win-playback-client.mjs'
 
 export const resolveSpeechUrl = resolveOpenAiSpeechUrl
 
@@ -59,10 +61,11 @@ function runCommandWithCancel(bin, args, { env = process.env, signal } = {}) {
 }
 
 export class TtsPlayer {
-  constructor({ fetchImpl = fetch, tmpDir = null, platform = process.platform } = {}) {
+  constructor({ fetchImpl = fetch, tmpDir = null, platform = process.platform, winPlayback = null } = {}) {
     this.fetch = fetchImpl
     this.tmpDir = tmpDir || path.join(os.tmpdir(), 'stardew-partner-tts')
     this.platform = platform
+    this.winPlayback = winPlayback || (platform === 'win32' ? new WinPlaybackClient({ platform }) : null)
     this._epoch = 0
     this._activeAbort = null
     this._inFlightSyntheses = new Set()
@@ -85,7 +88,13 @@ export class TtsPlayer {
       try { ctrl.abort() } catch { /* ignore */ }
     }
     this._inFlightSyntheses.clear()
+    this.winPlayback?.stop()
     this._speaking = false
+  }
+
+  dispose() {
+    this.stop()
+    this.winPlayback?.dispose()
   }
 
   /** Play a short chime tone to acknowledge wake word activation. */
@@ -221,6 +230,15 @@ export class TtsPlayer {
 
   async _playAudioFile(filePath, format, signal) {
     if (this.platform === 'win32') {
+      // Prefer persistent warm Windows playback helper (zero PowerShell cold-start gap!)
+      if (this.winPlayback?.isAvailable) {
+        try {
+          const warmRes = await this.winPlayback.playFile(crypto.randomUUID(), filePath, format, { signal })
+          if (warmRes) return warmRes
+        } catch {
+          // Fall back to one-shot PowerShell below if warm helper failed
+        }
+      }
       if (format === 'wav') {
         const script = '(New-Object System.Media.SoundPlayer $env:STARDEW_TTS_FILE).PlaySync()'
         return runCommandWithCancel(

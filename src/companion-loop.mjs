@@ -67,8 +67,10 @@ export class StardewRuntime {
     this.lastObservedModel = null
     this.voiceController = null
     this.memoryExtractor = null
+    this.visionAnalyzer = null
     this.lastGamePushEvent = null
     this._pushPollTimer = null
+    this._lastQuickObsAt = 0
 
     this._activeSaveId = null
     this._activeEpoch = null
@@ -101,6 +103,47 @@ export class StardewRuntime {
     }
     this.voiceController?.dispose()
     this.store.close()
+  }
+
+  /**
+   * Build a compact 1-line live game snapshot to prepend to voice utterances
+   * so simple queries (gold / clock / location / energy / health) skip the 1st tool round-trip!
+   */
+  async getQuickVoiceContextSnapshot({ maxAgeMs = 10000, timeoutMs = 450 } = {}) {
+    const { ident, profile } = this._activeIdentity()
+    if (ident.status !== 'loaded' || !profile) return ''
+
+    let obs = this._lastObs
+    const nowMs = this.now().getTime()
+    const isFresh = obs && (nowMs - this._lastQuickObsAt <= maxAgeMs)
+    if (!isFresh && typeof this.game.observe === 'function') {
+      try {
+        const fetched = await Promise.race([
+          this.game.observe(['game_clock', 'location', 'balance', 'energy', 'health']),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs)),
+        ])
+        if (fetched?.data) {
+          obs = fetched
+          this._lastObs = {
+            ...obs,
+            data: { ...(this._lastObs?.data || {}), ...fetched.data },
+          }
+          this._lastQuickObsAt = nowMs
+        }
+      } catch {
+        // use cached observation if fresh probe timed out
+      }
+    }
+    const d = obs?.data
+    if (!d) return ''
+    const parts = []
+    if (d.game_clock) parts.push(`时间:${formatClock(d.game_clock)}`)
+    if (d.location) parts.push(`地点:${d.location}`)
+    if (d.balance != null) parts.push(`金币:${d.balance}G`)
+    if (d.energy != null) parts.push(`体力:${d.energy}${d.max_energy ? `/${d.max_energy}` : ''}`)
+    if (d.health != null) parts.push(`生命:${d.health}${d.max_health ? `/${d.max_health}` : ''}`)
+    if (parts.length === 0) return ''
+    return `[本轮实时状态：${parts.join(' | ')}]`
   }
 
   isQuiet() {

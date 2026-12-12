@@ -9,6 +9,7 @@
  *   - Automatic TTS playback of assistant replies & background proactive/reminder announcements
  */
 
+import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -17,10 +18,11 @@ import { fileURLToPath } from 'node:url'
 
 import { PERSONA_STYLE_PRESETS } from '../config.mjs'
 import { AsrClient } from './asr-client.mjs'
-import { EMOTIONS, inferSpeechEmotion } from './emotion.mjs'
+import { DashScopeDuplexSession, supportsDashScopeDuplexStream } from './dashscope-stream.mjs'
+import { EMOTIONS, EmotionPrefixParser, inferSpeechEmotion, parseLeadingEmotionTag } from './emotion.mjs'
 import { SentenceChunker } from './stream-speaker.mjs'
 import { TtsPlayer } from './tts-player.mjs'
-import { computePcm16Rms, matchWakeWord, parseWakePhrases } from './wav.mjs'
+import { computePcm16Rms, encodePcm16ToWav, matchWakeWord, parseWakePhrases } from './wav.mjs'
 
 const VOICE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const WIN_HELPER_PATH = path.join(VOICE_DIR, 'win-audio-helper.ps1')
@@ -37,6 +39,7 @@ export class VoiceController {
     getContext = () => ({ gameObservation: null, personaStyle: 'casual' }),
     asrClient = null,
     ttsPlayer = null,
+    duplexFactory = null,
     platform = process.platform,
     now = () => Date.now(),
   }) {
@@ -45,6 +48,7 @@ export class VoiceController {
     this.getContext = getContext
     this.asr = asrClient || new AsrClient()
     this.tts = ttsPlayer || new TtsPlayer({ platform })
+    this.duplexFactory = duplexFactory
     this.platform = platform
     this.now = now
 
@@ -95,9 +99,18 @@ export class VoiceController {
     this._disposed = true
     this._unsubConfig?.()
     this._clearFollowUp()
-    this.tts.stop()
+    this._abortAllStreamTurns()
+    this.tts.dispose ? this.tts.dispose() : this.tts.stop()
     this._stopHelper()
     this.state = 'disabled'
+  }
+
+  _abortAllStreamTurns() {
+    for (const [k, turn] of this._streamTurns.entries()) {
+      this._cancelledTurns.add(k)
+      try { turn.duplex?.abort() } catch { /* ignore */ }
+    }
+    this._streamTurns.clear()
   }
 
   _log(event, detail = '') {
@@ -144,10 +157,13 @@ export class VoiceController {
       ptt_hotkey: cfg.pushToTalk.hotkey,
       ptt_gamepad: cfg.pushToTalk.gamepadButton,
       followup_active: this._followUpUntilMs > this.now(),
-      speaking: this.tts.isSpeaking,
+      speaking: this.tts.isSpeaking || this.state === 'speaking',
       tts_provider: this.lastTtsProvider || cfg.tts?.provider || 'edge',
+      playback_mode: this.tts.winPlayback?.isAvailable ? 'persistent_waveout' : 'standard',
       streaming_tts: Boolean(cfg.streamingTts),
       emotion_enabled: Boolean(cfg.emotion?.enabled),
+      llm_emotion_tag: Boolean(cfg.emotion?.llmTagEnabled),
+      attach_live_context: cfg.attachLiveContext !== false,
       last_emotion: this.lastEmotion,
       last_emotion_label: EMOTIONS[this.lastEmotion]?.label || this.lastEmotion,
       last_emotion_reason: this.lastEmotionReason,
@@ -165,6 +181,7 @@ export class VoiceController {
     const cfg = this.configManager.get().voice
     if (!cfg.enabled) {
       this._clearFollowUp()
+      this._abortAllStreamTurns()
       this.tts.stop()
       this._stopHelper()
       this.state = 'disabled'
@@ -296,12 +313,9 @@ export class VoiceController {
     if (!cfg.enabled || !cfg.pushToTalk.enabled) return
 
     if (pressed) {
-      // Barge-in: immediately interrupt ongoing TTS playback AND silence any active streaming turn!
-      for (const k of this._streamTurns.keys()) this._cancelledTurns.add(k)
-      this._streamTurns.clear()
-      if (this.tts.isSpeaking) {
-        this.tts.stop()
-      }
+      // Barge-in: immediately interrupt ongoing TTS playback AND silence any active streaming/duplex turn!
+      this._abortAllStreamTurns()
+      this.tts.stop()
       this._clearFollowUp()
       this._resetVad()
       this._pttActive = true
@@ -505,51 +519,225 @@ export class VoiceController {
   beginStreamTurn(turnKey, { sourceKind = 'reply' } = {}) {
     this._cancelledTurns.delete(turnKey)
     this._streamTurns.set(turnKey, {
+      prefixParser: new EmotionPrefixParser(),
       chunker: new SentenceChunker(),
       sourceKind,
+      lockedEmotion: null,
+      lockedReason: null,
+      duplex: null,
+      duplexStartPromise: null,
+      duplexFailed: false,
+      duplexStreamId: null,
+      duplexPcmMode: false,
+      duplexBufferedPcm: [],
+      fullCleanText: '',
       spokenCount: 0,
       lastPromise: null,
     })
   }
 
-  /** Feed incremental assistant `text-delta` for sentence-by-sentence low-latency playback. */
+  _startDuplexForTurn(turn, initialText) {
+    const { voiceCfg, ttsCfg } = this._resolveEffectiveTtsConfig()
+    const emo = turn.lockedEmotion
+      ? { emotion: turn.lockedEmotion, reason: turn.lockedReason || 'llm_tag', enabled: true }
+      : this._inferEmotionFor(initialText, { sourceKind: turn.sourceKind })
+
+    this.state = 'speaking'
+    this.lastEmotion = emo.emotion
+    this.lastEmotionReason = emo.reason
+    this.lastTtsProvider = 'dashscope-duplex'
+    this.lastSpokenText = initialText.slice(0, 280)
+
+    const streamId = `pcm-${crypto.randomUUID().slice(0, 8)}`
+    turn.duplexStreamId = streamId
+    const winPlayback = this.tts.winPlayback
+    const canStreamWaveOut = Boolean(winPlayback?.isAvailable)
+
+    const onPcmChunk = (pcmBuf) => {
+      if (turn.duplexFailed || !pcmBuf?.length) return
+      if (turn.duplexPcmMode && winPlayback) {
+        winPlayback.writePcmChunk(streamId, pcmBuf)
+      } else {
+        turn.duplexBufferedPcm.push(pcmBuf)
+      }
+    }
+
+    const factory = this.duplexFactory || (opts => new DashScopeDuplexSession(opts))
+    const duplex = factory({
+      ttsConfig: ttsCfg,
+      emotion: emo.emotion,
+      emotionEnabled: emo.enabled,
+      onPcmChunk,
+    })
+    turn.duplex = duplex
+
+    turn.duplexStartPromise = (async () => {
+      if (canStreamWaveOut) {
+        const started = await winPlayback.startPcmStream(streamId, {
+          sampleRate: duplex.sampleRate || 24000,
+          channels: 1,
+          bits: 16,
+        })
+        turn.duplexPcmMode = Boolean(started)
+        if (turn.duplexPcmMode && turn.duplexBufferedPcm.length > 0) {
+          for (const queuedBuf of turn.duplexBufferedPcm.splice(0)) {
+            winPlayback.writePcmChunk(streamId, queuedBuf)
+          }
+        }
+      }
+      await duplex.start()
+      this._log('tts_duplex', `[dashscope/${emo.emotion}/${emo.reason}] 双向流式 WSS 已建立 (${turn.duplexPcmMode ? 'waveOut直出' : 'PCM缓冲'})`)
+    })().catch((err) => {
+      turn.duplexFailed = true
+      this.lastError = err?.message || '百炼流式 WSS 启动失败'
+      this._log('tts_err', `[dashscope-duplex] ${this.lastError}`)
+    })
+  }
+
+  /** Feed incremental assistant `text-delta` for true duplex WSS or sentence-by-sentence playback. */
   pushStreamDelta(turnKey, delta) {
     if (!delta || this._cancelledTurns.has(turnKey)) return
-    const { voiceCfg } = this._resolveEffectiveTtsConfig()
-    if (!voiceCfg.enabled || !voiceCfg.speakReplies || !voiceCfg.streamingTts) return
+    const { voiceCfg, ttsCfg } = this._resolveEffectiveTtsConfig()
+    if (!voiceCfg.enabled || !voiceCfg.speakReplies) return
     const turn = this._streamTurns.get(turnKey)
     if (!turn) return
-    const sentences = turn.chunker.push(delta)
+
+    const parsed = turn.prefixParser.push(delta)
+    if (!parsed.decided) return
+    if (parsed.emotion && !turn.lockedEmotion) {
+      turn.lockedEmotion = parsed.emotion
+      turn.lockedReason = 'llm_tag'
+    }
+    const cleanDelta = parsed.text
+    if (!cleanDelta) return
+    turn.fullCleanText += cleanDelta
+
+    if (!voiceCfg.streamingTts) return
+
+    // Path A: True full-duplex WSS streaming (1 connection per turn + direct waveOut PCM playback!)
+    if (turn.duplex || supportsDashScopeDuplexStream(ttsCfg)) {
+      if (!turn.duplex) {
+        this._startDuplexForTurn(turn, cleanDelta)
+      }
+      if (!turn.duplexFailed) {
+        turn.duplex?.pushText(cleanDelta)
+      }
+      turn.spokenCount += 1
+      return
+    }
+
+    // Path B: Warm sentence-chunked streaming (Edge / Doubao / OpenAI / System)
+    const sentences = turn.chunker.push(cleanDelta)
     for (const sentence of sentences) {
       turn.spokenCount += 1
-      turn.lastPromise = this._enqueueSentence(sentence, { sourceKind: turn.sourceKind })
+      turn.lastPromise = this._enqueueSentence(sentence, {
+        explicitEmotion: turn.lockedEmotion,
+        explicitReason: turn.lockedReason,
+        sourceKind: turn.sourceKind,
+      })
     }
   }
 
   /** Cancel an in-progress streaming turn (e.g. when the LLM starts emitting a tool call). */
   cancelStreamTurn(turnKey) {
     this._cancelledTurns.add(turnKey)
+    const turn = this._streamTurns.get(turnKey)
     this._streamTurns.delete(turnKey)
+    if (turn?.duplex) {
+      try { turn.duplex.abort() } catch { /* ignore */ }
+      if (turn.duplexPcmMode) this.tts.winPlayback?.stop()
+    }
   }
 
-  /** Finalize an assistant turn: flush trailing streamed fragment or speak full non-streamed text. */
+  /** Finalize an assistant turn: flush duplex WSS / trailing sentence or speak full non-streamed text. */
   async endStreamTurn(turnKey, { hasToolCall = false, fullText = '', openFollowUp = true, sourceKind = 'reply' } = {}) {
     const turn = this._streamTurns.get(turnKey)
     this._streamTurns.delete(turnKey)
     if (this._cancelledTurns.has(turnKey)) {
       this._cancelledTurns.delete(turnKey)
+      try { turn?.duplex?.abort() } catch { /* ignore */ }
       return { spoken: false, aborted: true }
     }
-    if (hasToolCall) return { spoken: false, skipped: true }
+    if (hasToolCall) {
+      try { turn?.duplex?.abort() } catch { /* ignore */ }
+      return { spoken: false, skipped: true }
+    }
 
-    const { voiceCfg } = this._resolveEffectiveTtsConfig()
+    const { voiceCfg, ttsCfg } = this._resolveEffectiveTtsConfig()
     if (!voiceCfg.enabled || !voiceCfg.speakReplies) return { spoken: false, skipped: true }
 
+    if (turn) {
+      const flushed = turn.prefixParser.flush()
+      if (flushed.emotion && !turn.lockedEmotion) {
+        turn.lockedEmotion = flushed.emotion
+        turn.lockedReason = 'llm_tag'
+      }
+      if (flushed.text) {
+        turn.fullCleanText += flushed.text
+        if (turn.duplex && !turn.duplexFailed) {
+          turn.duplex.pushText(flushed.text)
+        } else if (voiceCfg.streamingTts) {
+          turn.chunker.push(flushed.text)
+        }
+      }
+    }
+
+    // Complete Path A: Full-duplex DashScope WSS session (includes clean fallback if start/stream failed)
+    if (voiceCfg.streamingTts && turn?.duplex) {
+      this.lastSpokenText = (turn.fullCleanText || fullText).slice(0, 280)
+      try {
+        await turn.duplexStartPromise
+        if (turn.duplexFailed) throw new Error(this.lastError || '百炼流式 WSS 失败')
+        const res = await turn.duplex.finishInput()
+        if (res?.aborted) return { spoken: false, aborted: true, provider: 'dashscope' }
+
+        if (turn.duplexPcmMode && this.tts.winPlayback) {
+          await this.tts.winPlayback.endPcmStream(turn.duplexStreamId)
+        } else if (turn.duplexBufferedPcm.length > 0 && this.platform !== 'linux') {
+          const wav = encodePcm16ToWav(Buffer.concat(turn.duplexBufferedPcm), turn.duplex.sampleRate || 24000, 1)
+          fs.mkdirSync(this.tts.tmpDir, { recursive: true })
+          const tmpFile = path.join(this.tts.tmpDir, `duplex-${Date.now()}.wav`)
+          fs.writeFileSync(tmpFile, wav)
+          try {
+            await this.tts._playAudioFile(tmpFile, 'wav', new AbortController().signal)
+          } finally {
+            try { fs.unlinkSync(tmpFile) } catch { /* ignore */ }
+          }
+        }
+        this.lastError = null
+        this._log('tts_ok', `[dashscope-duplex/${this.lastEmotion}] 全双工流播完成 (${res?.bytes || 0}B)`)
+        if (openFollowUp && voiceCfg.enabled && voiceCfg.followUpWindowSeconds > 0) {
+          this._openFollowUpWindow()
+        } else if (this.state === 'speaking') {
+          this.state = 'standby'
+        }
+        return { spoken: true, aborted: false, provider: 'dashscope', emotion: this.lastEmotion, duplex: true }
+      } catch (err) {
+        this.lastError = err?.message || '百炼流式播报失败'
+        this._log('tts_err', `[dashscope-duplex] ${this.lastError}`)
+        if (ttsCfg.fallbackToSystem && (turn.fullCleanText || fullText)) {
+          return this.speakReply(turn.fullCleanText || fullText, {
+            openFollowUp,
+            emotion: turn.lockedEmotion,
+            sourceKind,
+            forceSystemFallback: true,
+          })
+        }
+        if (this.state === 'speaking') this.state = 'standby'
+        return { spoken: false, error: this.lastError }
+      }
+    }
+
+    // Complete Path B: Sentence-chunked streaming
     if (voiceCfg.streamingTts && turn) {
       const rest = turn.chunker.flush()
       for (const sentence of rest) {
         turn.spokenCount += 1
-        turn.lastPromise = this._enqueueSentence(sentence, { sourceKind: turn.sourceKind || sourceKind })
+        turn.lastPromise = this._enqueueSentence(sentence, {
+          explicitEmotion: turn.lockedEmotion,
+          explicitReason: turn.lockedReason,
+          sourceKind: turn.sourceKind || sourceKind,
+        })
       }
       if (turn.spokenCount > 0 && turn.lastPromise) {
         const res = await turn.lastPromise
@@ -563,51 +751,74 @@ export class VoiceController {
       return { spoken: false, skipped: true }
     }
 
-    return this.speakReply(fullText, { openFollowUp, sourceKind })
+    return this.speakReply(fullText, { openFollowUp, emotion: turn?.lockedEmotion || null, sourceKind })
   }
 
-  async _enqueueSentence(sentence, { explicitEmotion = null, sourceKind = 'reply' } = {}) {
+  async _enqueueSentence(sentence, { explicitEmotion = null, explicitReason = null, sourceKind = 'reply', forceSystemFallback = false } = {}) {
     const { ttsCfg } = this._resolveEffectiveTtsConfig()
-    const emo = this._inferEmotionFor(sentence, { explicitEmotion, sourceKind })
+    const effectiveCfg = forceSystemFallback ? { ...ttsCfg, provider: 'system' } : ttsCfg
+    const parsed = parseLeadingEmotionTag(sentence)
+    const cleanSentence = parsed.text.trim()
+    if (!cleanSentence) return { spoken: false, skipped: true }
+
+    const chosenEmotion = explicitEmotion || parsed.emotion
+    const emo = chosenEmotion
+      ? { emotion: chosenEmotion, reason: explicitReason || (parsed.emotion ? 'llm_tag' : 'explicit'), enabled: true }
+      : this._inferEmotionFor(cleanSentence, { sourceKind })
     this.state = 'speaking'
-    this.lastSpokenText = sentence.slice(0, 280)
+    this.lastSpokenText = cleanSentence.slice(0, 280)
     this.lastEmotion = emo.emotion
     this.lastEmotionReason = emo.reason
     try {
-      const res = await this.tts.speak(sentence, ttsCfg, {
+      const res = await this.tts.speak(cleanSentence, effectiveCfg, {
         emotion: emo.emotion,
         emotionEnabled: emo.enabled,
       })
-      this.lastTtsProvider = res?.provider || ttsCfg.provider
+      this.lastTtsProvider = res?.provider || effectiveCfg.provider
       if (res?.fallbackFrom) {
         this._log('tts_fallback', `${res.fallbackFrom} 失败(${res.fallbackReason}) -> 已降级系统语音`)
       } else {
-        this._log('tts_ok', `[${this.lastTtsProvider}/${emo.emotion}] 「${sentence.slice(0, 48)}」`)
+        this._log('tts_ok', `[${this.lastTtsProvider}/${emo.emotion}/${emo.reason}] 「${cleanSentence.slice(0, 48)}」`)
       }
       this.lastError = null
       return res
     } catch (err) {
       this.lastError = err?.message || '语音播报失败'
-      this._log('tts_err', `[${ttsCfg.provider}] ${this.lastError}`)
+      this._log('tts_err', `[${effectiveCfg.provider}] ${this.lastError}`)
       if (this.state === 'speaking') this.state = 'standby'
       return { spoken: false, error: this.lastError }
     }
   }
 
   /** Speak an assistant reply (or proactive reminder) and open the follow-up window afterward. */
-  async speakReply(text, { openFollowUp = true, emotion = null, sourceKind = 'reply' } = {}) {
+  async speakReply(text, { openFollowUp = true, emotion = null, sourceKind = 'reply', forceSystemFallback = false } = {}) {
     const { voiceCfg } = this._resolveEffectiveTtsConfig()
     if (!voiceCfg.enabled || !voiceCfg.speakReplies) return { spoken: false, skipped: true }
-    const clean = String(text || '').trim()
+    const parsed = parseLeadingEmotionTag(text)
+    const clean = parsed.text.trim()
     if (!clean) return { spoken: false, skipped: true }
 
-    const res = await this._enqueueSentence(clean, { explicitEmotion: emotion, sourceKind })
+    const res = await this._enqueueSentence(clean, {
+      explicitEmotion: emotion || parsed.emotion,
+      explicitReason: emotion ? 'explicit' : (parsed.emotion ? 'llm_tag' : null),
+      sourceKind,
+      forceSystemFallback,
+    })
     if (res?.spoken && openFollowUp && voiceCfg.enabled && voiceCfg.followUpWindowSeconds > 0) {
       this._openFollowUpWindow()
     } else if (this.state === 'speaking') {
       this.state = 'standby'
     }
     return res
+  }
+
+  /** Immediately stop any active duplex stream or TTS playback (used by panel stop button or barge-in). */
+  stopSpeaking() {
+    this._abortAllStreamTurns()
+    this.tts.stop()
+    if (this.state === 'speaking') {
+      this.state = 'standby'
+    }
   }
 
   /** One-click TTS self-test callable from the status dashboard even while voice.enabled=false. */

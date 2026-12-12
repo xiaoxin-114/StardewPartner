@@ -415,7 +415,7 @@ export function createStardewTools(runtimeOrGetter) {
  * Vision screenshot tools exposed ONLY when `config.vision.enabled` is true.
  * Uses DSH's `ctx.attachments.saveImage` when available to emit real `image` ContentBlocks.
  */
-export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment = null } = {}) {
+export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment = null, analyzeScreenshot = null } = {}) {
   const getRuntime = typeof runtimeOrGetter === 'function' ? runtimeOrGetter : () => runtimeOrGetter
   return [
     makeTool({
@@ -440,7 +440,7 @@ export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment 
 
     {
       name: 'stardew_get_screenshot',
-      description: '获取当前游戏实时画面截图（target="current"）或按 screenshot_id 读取历史缓存截图，以图片形式交给视觉模型查看布局/箱子/菜单。',
+      description: '获取当前游戏实时画面截图（target="current"）或按 screenshot_id 读取历史缓存截图；如配置了视觉副模型则自动看图返回文字分析（纯文本主模型也可用），否则直接附带图片。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -448,6 +448,10 @@ export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment 
           target: {
             type: 'string',
             description: '填 "current" 获取实时画面截图，或填 stardew_list_screenshots 返回的 screenshot_id。',
+          },
+          question: {
+            type: 'string',
+            description: '可选：希望重点查看画面的什么内容（例如 "看看我农场布局有什么可优化的" 或 "我面前这是什么建筑"）。',
           },
           save_profile_id: {
             type: 'string',
@@ -476,17 +480,43 @@ export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment 
       async execute(rawArgs) {
         const args = sanitizeToolArgs(rawArgs)
         try {
-          const shot = await getRuntime().getScreenshot({
+          const rt = getRuntime()
+          const shot = await rt.getScreenshot({
             target: args.target || 'current',
             saveProfileId: args.save_profile_id || null,
           })
           const { pngBuffer, name, ...meta } = shot
+          const visionModel = rt?.configManager?.get?.()?.vision?.model || ''
+          const analyzer = analyzeScreenshot || rt?.visionAnalyzer || null
+
+          let attachment = null
           if (typeof saveImageAttachment === 'function' && pngBuffer) {
-            const attachment = await saveImageAttachment({
+            attachment = await saveImageAttachment({
               data: new Uint8Array(pngBuffer),
               mediaType: 'image/png',
               name,
             })
+          }
+
+          // Mode 1: Decoupled vision sidecar model -> analyze via VLM and return pure text to fast text-only main LLM!
+          if (visionModel && typeof analyzer === 'function' && (attachment || pngBuffer)) {
+            const visualDescription = await analyzer({
+              attachment,
+              pngBuffer,
+              question: args.question || '请简洁描述当前《星露谷物语》游戏画面中的关键信息、建筑布局、角色位置和显眼物品。',
+              meta,
+              modelSpec: visionModel,
+            })
+            return JSON.stringify({
+              ...meta,
+              mode: 'vision_sidecar',
+              vision_model: visionModel,
+              visual_description: visualDescription,
+            })
+          }
+
+          // Mode 2: Native image attachment passthrough (when main session itself is a VLM)
+          if (attachment) {
             return JSON.stringify({ ...meta, attachment })
           }
           return JSON.stringify({ ...meta, image_attached: false, note: '当前宿主未提供附件存储，仅返回截图元数据。' })

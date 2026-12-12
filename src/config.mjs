@@ -39,8 +39,8 @@ export const PERSONA_STYLE_PRESETS = Object.freeze({
   },
 })
 
-/** Render the dynamic persona style + user custom prompt appended to the base DSH persona. */
-export function buildPersonaAddon(chatCfg = {}) {
+/** Render the dynamic persona style + user custom prompt + optional LLM emotion tag rule appended to the base DSH persona. */
+export function buildPersonaAddon(chatCfg = {}, voiceCfg = null) {
   const styleKey = Object.prototype.hasOwnProperty.call(PERSONA_STYLE_PRESETS, chatCfg?.personaStyle)
     ? chatCfg.personaStyle
     : 'casual'
@@ -49,6 +49,18 @@ export function buildPersonaAddon(chatCfg = {}) {
   const parts = [`当前陪玩风格（${preset.label}）：\n${preset.prompt}`]
   if (extra) {
     parts.push(`玩家自定义补充要求（不违背上方事实查证与工具调用规则的前提下优先满足）：\n${extra}`)
+  }
+  if (
+    voiceCfg?.enabled &&
+    voiceCfg?.speakReplies !== false &&
+    voiceCfg?.emotion?.enabled !== false &&
+    voiceCfg?.emotion?.llmTagEnabled !== false
+  ) {
+    parts.push(
+      '语音播报情绪标签（当前已开启语音情绪联动）：\n' +
+      '每轮正常回复时，请在整段回复的最开头输出且仅输出一个标准情绪标签：' +
+      '[平静] / [开心] / [紧张] / [温柔] / [调侃] / [心疼] / [惊讶] / [干练]（紧接正文，不要换行、不要解释标签、正文中不要再重复使用方括号标签；语音播报端会自动剥离该标签并用对应语气朗读）。',
+    )
   }
   return parts.join('\n\n')
 }
@@ -83,8 +95,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     judgePrompt: DEFAULT_JUDGE_PROMPT,
   },
   vision: {
-    /** Enable when using a vision-capable model (VLM) to expose stardew_list_screenshots / stardew_get_screenshot. */
+    /** Enable stardew_list_screenshots / stardew_get_screenshot tools. */
     enabled: false,
+    /** Optional decoupled VLM sidecar ("provider/model"). When set, main session stays on a fast text LLM while screenshots are analyzed internally and returned as text. */
+    model: '',
   },
   memory: {
     /** Asynchronously extract implicit preferences after idle turns without slowing down replies. */
@@ -106,11 +120,15 @@ export const DEFAULT_CONFIG = Object.freeze({
     streamingTts: true,
     /** Automatically couple Edge neural voice & default emotion with active companion personaStyle. */
     linkPersonaVoice: false,
+    /** Prepend a 1-line live game snapshot to voice turns so common questions answer in 1 LLM call. */
+    attachLiveContext: true,
     /** Play a subtle chime beep when wake word activates listening. */
     chimeOnWake: true,
     emotion: {
-      /** Dynamically infer speech emotion from live game state & reply text without altering chat text. */
+      /** Dynamically infer speech emotion from live game state, LLM opening tag & reply text. */
       enabled: true,
+      /** Ask LLM to prepend one standard emotion tag ([平静]/[开心]/[紧张]/[温柔]/[调侃]/[心疼]/[惊讶]/[干练]) and strip it before TTS. */
+      llmTagEnabled: true,
       /** Emotion expressiveness intensity (0.4 ~ 1.5). */
       intensity: 1.0,
     },
@@ -303,6 +321,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
 
   const vision = {
     enabled: readBool(visIn.enabled, base.vision.enabled),
+    model: readStr(visIn.model, base.vision.model, 200),
   }
 
   const memory = {
@@ -341,9 +360,11 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     speakReplies: readBool(voiceIn.speakReplies, base.voice.speakReplies),
     streamingTts: readBool(voiceIn.streamingTts, base.voice.streamingTts),
     linkPersonaVoice: readBool(voiceIn.linkPersonaVoice, base.voice.linkPersonaVoice),
+    attachLiveContext: readBool(voiceIn.attachLiveContext, base.voice.attachLiveContext),
     chimeOnWake: readBool(voiceIn.chimeOnWake, base.voice.chimeOnWake),
     emotion: {
       enabled: readBool(emoIn.enabled, base.voice.emotion.enabled),
+      llmTagEnabled: readBool(emoIn.llmTagEnabled, base.voice.emotion.llmTagEnabled),
       intensity: clampFinite(
         emoIn.intensity !== undefined ? emoIn.intensity : base.voice.emotion.intensity,
         0.4, 1.5, base.voice.emotion.intensity,

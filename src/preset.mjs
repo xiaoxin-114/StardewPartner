@@ -43,8 +43,8 @@ export function apply(ctx) {
     if (ctx.systemPrompt && typeof ctx.systemPrompt.variable === 'function') {
       disposers.push(
         ctx.systemPrompt.variable('stardew_persona_addon', () => {
-          const chatCfg = getActiveRuntime()?.configManager?.get()?.chat || {}
-          return buildPersonaAddon(chatCfg)
+          const cfg = getActiveRuntime()?.configManager?.get() || {}
+          return buildPersonaAddon(cfg.chat || {}, cfg.voice || {})
         }),
       )
     }

@@ -68,7 +68,19 @@
 
 ---
 
-## 四、后续可选演进（四期方向）
+## 四、四期已落地能力（`v0.6.0`，2026-12-13）
+1. **单连接全双工 WSS 语音流 + Windows 常驻 `waveOut` 直出（`src/voice/dashscope-stream.mjs` & `win-playback-helper.ps1`）**
+   - 阿里云百炼 `qwen-audio-3.1-tts-flash` / `cosyvoice-*`（`/api-ws/v1/inference`）与 `*-realtime`（`/api-ws/v1/realtime`）支持**单连接全双工流式合成**：一整轮回复只建立 1 条 WSS 连接，LLM 每产出一个文本片段即 `continue-task` / `input_text_buffer.append` 推送，收到 24kHz 16-bit PCM 二进制音频帧立即写入 Windows 常驻 `winmm.dll` `waveOut` 音频队列，彻底消除句间断层与每句冷启动 `powershell.exe` 延迟；Edge/豆包/OpenAI 也复用同一常驻进程的 `PLAY_FILE` 通道，PTT 按下通过 `waveOutReset` 实现 `<15ms` 即时打断。
+2. **LLM 驱动 8 类标准情绪联动（`src/voice/emotion.mjs` & `src/config.mjs`）**
+   - 扩展至 8 类标准情绪（`neutral` / `excited` / `urgent` / `gentle` / `playful` / `sympathetic` / `surprised` / `serious`）；在 `buildPersonaAddon` 中动态注入句首单标签指令，由流式 `EmotionPrefixParser` 增量解析并在送入 TTS 前自动剥离标签，精准驱动百炼 `instruction`、豆包 `emotion`、OpenAI `instructions` 与 Edge 韵律参数；未输出标签时无缝回退至游戏状态+文本推断。
+3. **语音提问附带本轮实时状态快照（`voice.attachLiveContext`）**
+   - `CompanionRuntime.getQuickVoiceContextSnapshot()` 在发送语音转写文本前附带紧凑 1 行 `[本轮实时状态：时间/地点/金币/体力/生命]`（命中 10s 缓存或 450ms 快速观察），让常见游戏状态问答在 1 轮 LLM 调用内直接回复，免去 `stardew_observe_game` 工具往返。
+4. **主对话与视觉副模型解耦（`vision.model`）**
+   - 支持为 `stardew_get_screenshot` 配置独立 `vision.model`（`provider/model`），通过 DSH `ctx.get('llm').stream()` 携带原生 `ImageBlock` 旁路调用视觉模型，仅将纯文本 `visual_description` 返回给主会话，使主陪玩会话可以始终运行极速无思考文本模型。
+
+---
+
+## 五、后续可选演进
 1. **StarDojo C# Mod 轻量化源码改造**（独立 C# SMAPI 工程）：挂钩 SMAPI `Warped` / `MenuChanged` / `TimeChanged` / `DayStarted` 推送至 `/api/game-event`，按需关闭默认截图载荷以进一步降低游戏内传输开销。
-2. **更多 TTS/ASR 厂商扩展**：借助现有 `registerTtsProvider` / `registerAsrProvider` 注册表，按需接入 MiniMax 海螺 Speech-02、讯飞 WebSocket、本地 GPT-SoVITS / Fish-Speech 专属协议等。
+2. **更多全双工 TTS/ASR 厂商扩展**：借助现有 `registerTtsProvider` / `registerAsrProvider` 注册表，按需接入豆包双向 WSS、MiniMax 海螺 Speech-02、讯飞 WebSocket、本地 GPT-SoVITS / Fish-Speech 专属协议等。
 3. **可选独立本地离线 KWS（Sherpa-ONNX 守护进程）**：如需纯离线唤醒词检测，可作为独立侧车接入现有 `VoiceController`。

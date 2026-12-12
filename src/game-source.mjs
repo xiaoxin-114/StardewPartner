@@ -160,6 +160,24 @@ export function projectObservation(raw, fields) {
   if (fieldSet.has('balance') && isInt(player.Money, 0)) {
     result.balance = player.Money
   }
+  if (fieldSet.has('energy')) {
+    const cur = Number.isFinite(player.Energy) ? Math.round(player.Energy)
+      : (Number.isFinite(player.Stamina) ? Math.round(player.Stamina) : null)
+    const max = Number.isFinite(player.MaxEnergy) ? Math.round(player.MaxEnergy)
+      : (Number.isFinite(player.MaxStamina) ? Math.round(player.MaxStamina) : null)
+    if (cur !== null && cur >= 0) {
+      result.energy = cur
+      if (max !== null && max > 0) result.max_energy = max
+    }
+  }
+  if (fieldSet.has('health')) {
+    const cur = Number.isFinite(player.Health) ? Math.round(player.Health) : null
+    const max = Number.isFinite(player.MaxHealth) ? Math.round(player.MaxHealth) : null
+    if (cur !== null && cur >= 0) {
+      result.health = cur
+      if (max !== null && max > 0) result.max_health = max
+    }
+  }
   if (fieldSet.has('location') && location) {
     result.location = location
   }
