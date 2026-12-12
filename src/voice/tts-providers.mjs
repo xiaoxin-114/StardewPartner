@@ -214,15 +214,19 @@ registerTtsProvider('doubao', {
 })
 
 // 3. Alibaba Cloud Bailian / DashScope TTS
-//    - Qwen-TTS (`qwen3-tts-flash` / `qwen-tts`): official HTTP REST (`multimodal-generation/generation`)
-//    - CosyVoice (`cosyvoice-v2` / `cosyvoice-v3-flash` / `cosyvoice-v3-plus`): official WSS (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`)
-//      (also supports Workspace HTTP REST if user explicitly sets an `https://.../SpeechSynthesizer` URL)
-async function synthesizeDashScopeCosyVoiceWss({
+//    - Qwen-Audio 3.1 (`qwen-audio-3.1-tts-flash`) & CosyVoice (`cosyvoice-v2` / `cosyvoice-v3-*`):
+//      official Inference WSS (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`, run-task -> continue-task -> finish-task)
+//    - Realtime (`qwen3-tts-flash-realtime` / `qwen-tts-realtime`):
+//      official Realtime WSS (`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=...`)
+//    - Qwen3-TTS (`qwen3-tts-flash` / `qwen-tts`):
+//      official HTTP REST (`https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`)
+async function synthesizeDashScopeInferenceWss({
   endpoint,
   apiKey,
   model,
   voice,
   format,
+  sampleRate,
   speed,
   text,
   instruct,
@@ -241,6 +245,7 @@ async function synthesizeDashScopeCosyVoiceWss({
   return new Promise((resolve, reject) => {
     const taskId = crypto.randomUUID()
     const audioChunks = []
+    let lastServerMsg = ''
     let settled = false
     const finish = (err, buf) => {
       if (settled) return
@@ -253,12 +258,13 @@ async function synthesizeDashScopeCosyVoiceWss({
     }
     const onAbort = () => finish(new DOMException('Aborted', 'AbortError'))
     signal?.addEventListener('abort', onAbort, { once: true })
-    const timer = setTimeout(() => finish(new Error('阿里云百炼 CosyVoice WSS 合成超时')), timeoutMs || 20000)
+    const timer = setTimeout(() => finish(new Error('阿里云百炼 Inference WSS 合成超时')), timeoutMs || 20000)
 
     ws.onBinary(chunk => {
       if (chunk?.length) audioChunks.push(chunk)
     })
     ws.onText(raw => {
+      lastServerMsg = String(raw || '').slice(0, 200)
       let msg
       try { msg = JSON.parse(raw) } catch { return }
       const ev = msg?.header?.event
@@ -273,16 +279,23 @@ async function synthesizeDashScopeCosyVoiceWss({
         }))
       } else if (ev === 'task-finished') {
         if (audioChunks.length > 0) finish(null, Buffer.concat(audioChunks))
-        else finish(new Error('阿里云百炼 CosyVoice WSS 完成但未返回音频数据'))
+        else finish(new Error('阿里云百炼 WSS 完成但未返回音频数据'))
       } else if (ev === 'task-failed') {
-        finish(new Error(`阿里云百炼 CosyVoice WSS 失败：${msg?.header?.error_message || msg?.header?.error_code || '未知错误'}`))
+        finish(new Error(`阿里云百炼 WSS 失败 (${msg?.header?.error_code || 'err'})：${msg?.header?.error_message || lastServerMsg}`))
       }
     })
-    ws.onError(err => finish(new Error(`阿里云百炼 CosyVoice WSS 错误：${err?.message || err}`)))
-    ws.onClose(() => {
+    ws.onError(err => finish(new Error(`阿里云百炼 WSS 错误：${err?.message || err}`)))
+    ws.onClose((info) => {
       if (!settled) {
         if (audioChunks.length > 0) finish(null, Buffer.concat(audioChunks))
-        else finish(new Error('阿里云百炼 CosyVoice WSS 连接提前关闭'))
+        else {
+          const detail = [
+            info?.code ? `code=${info.code}` : '',
+            info?.reason ? `reason=${info.reason}` : '',
+            lastServerMsg ? `last=${lastServerMsg}` : '',
+          ].filter(Boolean).join(', ')
+          finish(new Error(`阿里云百炼 WSS 连接提前关闭${detail ? ` (${detail})` : ''}`))
+        }
       }
     })
     ws.drainInitial?.()
@@ -291,7 +304,7 @@ async function synthesizeDashScopeCosyVoiceWss({
       text_type: 'PlainText',
       voice,
       format,
-      sample_rate: 22050,
+      sample_rate: sampleRate || 24000,
       volume: 50,
       rate: speed,
       pitch: 1.0,
@@ -340,6 +353,7 @@ async function synthesizeDashScopeRealtimeWss({
   return new Promise((resolve, reject) => {
     const sampleRate = 24000
     const pcmChunks = []
+    let lastServerMsg = ''
     let settled = false
     let sessionSent = false
     let textSent = false
@@ -393,6 +407,7 @@ async function synthesizeDashScopeRealtimeWss({
     }
 
     ws.onText((raw) => {
+      lastServerMsg = String(raw || '').slice(0, 200)
       let ev
       try { ev = JSON.parse(raw) } catch { return }
       const type = ev?.type
@@ -417,12 +432,17 @@ async function synthesizeDashScopeRealtimeWss({
       if (chunk?.length) pcmChunks.push(chunk)
     })
     ws.onError(err => finish(new Error(`阿里云百炼 Realtime WSS 连接错误：${err?.message || err}`)))
-    ws.onClose(() => {
+    ws.onClose((info) => {
       if (!settled) {
         if (pcmChunks.length > 0) {
           finish(null, encodePcm16ToWav(Buffer.concat(pcmChunks), sampleRate, 1))
         } else {
-          finish(new Error('阿里云百炼 Realtime WSS 连接提前关闭'))
+          const detail = [
+            info?.code ? `code=${info.code}` : '',
+            info?.reason ? `reason=${info.reason}` : '',
+            lastServerMsg ? `last=${lastServerMsg}` : '',
+          ].filter(Boolean).join(', ')
+          finish(new Error(`阿里云百炼 Realtime WSS 连接提前关闭${detail ? ` (${detail})` : ''}`))
         }
       }
     })
@@ -444,16 +464,18 @@ registerTtsProvider('dashscope', {
     }
     const model = (ttsConfig.model || 'qwen-audio-3.1-tts-flash').trim()
     const endpoint = (ttsConfig.baseUrl || '').trim()
-    const isRealtime = /realtime|qwen-audio-3\.1|qwen3-tts.*realtime/i.test(model) || /\/realtime(\?|$)/i.test(endpoint)
-    const isCosyVoice = !isRealtime && (/cosyvoice/i.test(model) || /\/inference(\?|$)/i.test(endpoint))
-    const voice = (ttsConfig.voice || (isCosyVoice ? 'longanyang' : 'Cherry')).trim()
+    const isRealtime = /realtime/i.test(model) || /\/realtime(\?|$)/i.test(endpoint)
+    const isQwenAudio31 = /qwen-audio-3/i.test(model)
+    const isInferenceWss = !isRealtime && (isQwenAudio31 || /cosyvoice/i.test(model) || /\/inference(\?|$)/i.test(endpoint))
+    const defaultVoice = isQwenAudio31 ? 'longanhuan_v3.1' : (/cosyvoice/i.test(model) ? 'longanyang' : 'Cherry')
+    const voice = (ttsConfig.voice || defaultVoice).trim()
     const mapped = emotionEnabled
       ? mapEmotionForProvider('dashscope', emotion, { intensity: ttsConfig.emotionIntensity })
       : { instructions: '', rateDelta: 0 }
     const speed = clampSpeed(ttsConfig.speed, mapped.rateDelta)
     let format = ttsConfig.format === 'wav' ? 'wav' : 'mp3'
 
-    // Route 1: DashScope Realtime WSS (`qwen-audio-3.1-tts-flash`, `qwen3-tts-flash-realtime`, etc.)
+    // Route 1: DashScope Realtime WSS (`qwen3-tts-flash-realtime`, `qwen-tts-realtime`)
     if (isRealtime && !/^https?:\/\//i.test(endpoint)) {
       const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime'
       const audio = await synthesizeDashScopeRealtimeWss({
@@ -471,18 +493,19 @@ registerTtsProvider('dashscope', {
       return { audio, format: 'wav', provider: 'dashscope' }
     }
 
-    // Route 2: CosyVoice official WebSocket protocol (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`)
-    if (isCosyVoice && !/^https?:\/\//i.test(endpoint)) {
+    // Route 2: DashScope Inference WSS (`qwen-audio-3.1-tts-flash` & `cosyvoice-*`)
+    if (isInferenceWss && !/^https?:\/\//i.test(endpoint)) {
       const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
-      const audio = await synthesizeDashScopeCosyVoiceWss({
+      const audio = await synthesizeDashScopeInferenceWss({
         endpoint: wsUrl,
         apiKey: ttsConfig.apiKey,
         model,
         voice,
         format,
+        sampleRate: isQwenAudio31 ? 24000 : 22050,
         speed,
         text,
-        instruct: emotionEnabled && /v3|instruct/i.test(model) ? mapped.instructions : '',
+        instruct: emotionEnabled && (isQwenAudio31 || /v3|instruct/i.test(model)) ? mapped.instructions : '',
         timeoutMs: ttsConfig.timeoutMs || 20000,
         signal,
         wsFactory,
@@ -490,11 +513,11 @@ registerTtsProvider('dashscope', {
       return { audio, format, provider: 'dashscope' }
     }
 
-    // Route 3: HTTP REST (Qwen-TTS multimodal-generation OR explicit Workspace CosyVoice SpeechSynthesizer URL)
+    // Route 3: HTTP REST (Qwen3-TTS multimodal-generation OR explicit Workspace SpeechSynthesizer URL)
     const sig = combineSignal(signal, ttsConfig.timeoutMs || 20000)
     let httpEndpoint = endpoint
     let body
-    if (isCosyVoice) {
+    if (isInferenceWss) {
       body = {
         model,
         input: { text },

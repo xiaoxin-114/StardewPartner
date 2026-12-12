@@ -139,9 +139,15 @@ export function openWebSocket(urlStr, { headers = {}, timeoutMs = 18000, signal 
 
       const handleFrame = (opcode, payload) => {
         if (opcode === 0x8) {
+          let code = 1005
+          let reason = ''
+          if (payload && payload.length >= 2) {
+            code = payload.readUInt16BE(0)
+            reason = payload.subarray(2).toString('utf8')
+          }
           closed = true
           try { socket.destroy() } catch { /* ignore */ }
-          emit('close')
+          emit('close', { code, reason })
           return
         }
         if (opcode === 0x9) {
@@ -215,7 +221,7 @@ export function openWebSocket(urlStr, { headers = {}, timeoutMs = 18000, signal 
       socket.on('close', () => {
         if (!closed) {
           closed = true
-          emit('close')
+          emit('close', { code: 1006, reason: '' })
         }
       })
 

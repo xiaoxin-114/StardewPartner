@@ -172,13 +172,13 @@ test('Multi-vendor TTS adapters support Doubao V1/V3, DashScope Qwen-TTS, OpenAI
   assert.equal(ds.format, 'wav')
   assert.equal(ds.audio.toString('utf8'), 'RIFF_WAV_DATA')
 
-  // 3b. DashScope CosyVoice official WSS protocol (run-task -> task-started -> continue-task -> finish-task -> binary audio)
+  // 3b. DashScope Inference WSS protocol (`qwen-audio-3.1-tts-flash` & `cosyvoice-*`: run-task -> task-started -> continue-task -> finish-task)
   const sentFrames = []
   const dsWss = await getTtsProvider('dashscope').synthesize({
-    text: '百炼 CosyVoice WSS 测试',
+    text: '百炼 Qwen-Audio 3.1 WSS 测试',
     emotion: 'excited',
     emotionEnabled: true,
-    ttsConfig: { apiKey: 'dsk-wss', model: 'cosyvoice-v3-flash', voice: 'longanyang', format: 'mp3' },
+    ttsConfig: { apiKey: 'dsk-wss', model: 'qwen-audio-3.1-tts-flash', voice: 'longanhuan_v3.1', format: 'mp3' },
     wsFactory: async (url, opts) => {
       assert.equal(url, 'wss://dashscope.aliyuncs.com/api-ws/v1/inference')
       assert.equal(opts.headers.Authorization, 'Bearer dsk-wss')
@@ -212,18 +212,19 @@ test('Multi-vendor TTS adapters support Doubao V1/V3, DashScope Qwen-TTS, OpenAI
   assert.equal(dsWss.format, 'mp3')
   assert.equal(dsWss.audio.toString('utf8'), 'COSY_MP3_1_PART2')
   assert.deepEqual(sentFrames.map(f => f.header.action), ['run-task', 'continue-task', 'finish-task'])
-  assert.equal(sentFrames[0].payload.model, 'cosyvoice-v3-flash')
-  assert.equal(sentFrames[0].payload.parameters.voice, 'longanyang')
+  assert.equal(sentFrames[0].payload.model, 'qwen-audio-3.1-tts-flash')
+  assert.equal(sentFrames[0].payload.parameters.voice, 'longanhuan_v3.1')
+  assert.equal(sentFrames[0].payload.parameters.sample_rate, 24000)
 
-  // 3c. DashScope Realtime WSS protocol (`qwen-audio-3.1-tts-flash` -> session.created -> session.update -> append/commit -> response.audio.delta -> WAV)
+  // 3c. DashScope Realtime WSS protocol (`qwen3-tts-flash-realtime` -> session.created -> session.update -> append/commit -> response.audio.delta -> WAV)
   const rtSent = []
   const dsRt = await getTtsProvider('dashscope').synthesize({
-    text: '百炼 Qwen-Audio 3.1 实时测试',
+    text: '百炼 Qwen3-TTS Realtime 测试',
     emotion: 'gentle',
     emotionEnabled: true,
-    ttsConfig: { apiKey: 'dsk-rt', model: 'qwen-audio-3.1-tts-flash', voice: 'Cherry', speed: 1.0 },
+    ttsConfig: { apiKey: 'dsk-rt', model: 'qwen3-tts-flash-realtime', voice: 'Cherry', speed: 1.0 },
     wsFactory: async (url, opts) => {
-      assert.equal(url, 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-tts-flash')
+      assert.equal(url, 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-tts-flash-realtime')
       assert.equal(opts.headers.Authorization, 'Bearer dsk-rt')
       const listeners = { text: [], binary: [], close: [], error: [] }
       return {
