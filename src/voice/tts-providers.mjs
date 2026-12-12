@@ -13,6 +13,7 @@ import crypto from 'node:crypto'
 
 import { EDGE_CHINESE_VOICES, synthesizeEdgeTts } from './edge-tts.mjs'
 import { mapEmotionForProvider } from './emotion.mjs'
+import { encodePcm16ToWav } from './wav.mjs'
 import { openWebSocket } from './ws-client.mjs'
 
 const registry = new Map()
@@ -311,25 +312,166 @@ async function synthesizeDashScopeCosyVoiceWss({
   })
 }
 
+// 3b. DashScope Realtime WSS (`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=...`)
+//     Used by `qwen-audio-3.1-tts-flash`, `qwen3-tts-flash-realtime`, `qwen-tts-realtime`, etc.
+async function synthesizeDashScopeRealtimeWss({
+  endpoint,
+  apiKey,
+  model,
+  voice,
+  speed,
+  text,
+  instruct,
+  timeoutMs,
+  signal,
+  wsFactory = openWebSocket,
+}) {
+  const url = endpoint.includes('model=')
+    ? endpoint
+    : `${endpoint}${endpoint.includes('?') ? '&' : '?'}model=${encodeURIComponent(model)}`
+  const ws = await wsFactory(url, {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+    timeoutMs: timeoutMs || 18000,
+    signal,
+  })
+
+  return new Promise((resolve, reject) => {
+    const sampleRate = 24000
+    const pcmChunks = []
+    let settled = false
+    let sessionSent = false
+    let textSent = false
+
+    const finish = (err, wavBuf) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      ws.close()
+      if (err) reject(err)
+      else resolve(wavBuf)
+    }
+    const onAbort = () => finish(new DOMException('Aborted', 'AbortError'))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => finish(new Error('阿里云百炼 Realtime WSS 合成超时')), timeoutMs || 20000)
+
+    const sendSessionUpdate = () => {
+      if (sessionSent) return
+      sessionSent = true
+      const session = {
+        voice,
+        mode: 'commit',
+        language_type: 'Chinese',
+        response_format: 'pcm',
+        sample_rate: sampleRate,
+        speech_rate: speed,
+        volume: 50,
+        pitch_rate: 1.0,
+      }
+      if (instruct) session.instructions = instruct
+      ws.sendText(JSON.stringify({
+        event_id: crypto.randomUUID(),
+        type: 'session.update',
+        session,
+      }))
+    }
+
+    const sendTextCommit = () => {
+      if (textSent) return
+      textSent = true
+      ws.sendText(JSON.stringify({
+        event_id: crypto.randomUUID(),
+        type: 'input_text_buffer.append',
+        text,
+      }))
+      ws.sendText(JSON.stringify({
+        event_id: crypto.randomUUID(),
+        type: 'input_text_buffer.commit',
+      }))
+    }
+
+    ws.onText((raw) => {
+      let ev
+      try { ev = JSON.parse(raw) } catch { return }
+      const type = ev?.type
+      if (type === 'session.created') {
+        sendSessionUpdate()
+      } else if (type === 'session.updated') {
+        sendTextCommit()
+      } else if (type === 'response.audio.delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+        pcmChunks.push(Buffer.from(ev.delta, 'base64'))
+      } else if (type === 'response.done' || type === 'session.finished') {
+        if (pcmChunks.length > 0) {
+          const wav = encodePcm16ToWav(Buffer.concat(pcmChunks), sampleRate, 1)
+          finish(null, wav)
+        } else {
+          finish(new Error('阿里云百炼 Realtime WSS 完成但未返回音频数据'))
+        }
+      } else if (type === 'error') {
+        finish(new Error(`阿里云百炼 Realtime WSS 错误：${ev?.error?.message || ev?.message || JSON.stringify(ev).slice(0, 140)}`))
+      }
+    })
+    ws.onBinary((chunk) => {
+      if (chunk?.length) pcmChunks.push(chunk)
+    })
+    ws.onError(err => finish(new Error(`阿里云百炼 Realtime WSS 连接错误：${err?.message || err}`)))
+    ws.onClose(() => {
+      if (!settled) {
+        if (pcmChunks.length > 0) {
+          finish(null, encodePcm16ToWav(Buffer.concat(pcmChunks), sampleRate, 1))
+        } else {
+          finish(new Error('阿里云百炼 Realtime WSS 连接提前关闭'))
+        }
+      }
+    })
+    ws.drainInitial?.()
+    // Fallback kick if server does not emit session.created within 600ms
+    setTimeout(() => {
+      if (!settled && !sessionSent) sendSessionUpdate()
+    }, 600)
+  })
+}
+
 registerTtsProvider('dashscope', {
-  label: '阿里云百炼 · DashScope（CosyVoice WSS / Qwen-TTS）',
+  label: '阿里云百炼 · DashScope（Realtime WSS / CosyVoice WSS / HTTP）',
   supportsEmotion: true,
   requiresApiKey: true,
   async synthesize({ text, ttsConfig, emotion, emotionEnabled, signal, fetchImpl = fetch, wsFactory = openWebSocket }) {
     if (!ttsConfig.apiKey) {
       throw new Error('阿里云百炼 TTS 需要填写 DashScope API Key')
     }
-    const model = (ttsConfig.model || 'cosyvoice-v3-flash').trim()
-    const isCosyVoice = /cosyvoice/i.test(model) || /^wss?:\/\//i.test(ttsConfig.baseUrl || '')
+    const model = (ttsConfig.model || 'qwen-audio-3.1-tts-flash').trim()
+    const endpoint = (ttsConfig.baseUrl || '').trim()
+    const isRealtime = /realtime|qwen-audio-3\.1|qwen3-tts.*realtime/i.test(model) || /\/realtime(\?|$)/i.test(endpoint)
+    const isCosyVoice = !isRealtime && (/cosyvoice/i.test(model) || /\/inference(\?|$)/i.test(endpoint))
     const voice = (ttsConfig.voice || (isCosyVoice ? 'longanyang' : 'Cherry')).trim()
     const mapped = emotionEnabled
       ? mapEmotionForProvider('dashscope', emotion, { intensity: ttsConfig.emotionIntensity })
       : { instructions: '', rateDelta: 0 }
     const speed = clampSpeed(ttsConfig.speed, mapped.rateDelta)
     let format = ttsConfig.format === 'wav' ? 'wav' : 'mp3'
-    let endpoint = (ttsConfig.baseUrl || '').trim()
 
-    // Route 1: CosyVoice official WebSocket protocol (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`)
+    // Route 1: DashScope Realtime WSS (`qwen-audio-3.1-tts-flash`, `qwen3-tts-flash-realtime`, etc.)
+    if (isRealtime && !/^https?:\/\//i.test(endpoint)) {
+      const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime'
+      const audio = await synthesizeDashScopeRealtimeWss({
+        endpoint: wsUrl,
+        apiKey: ttsConfig.apiKey,
+        model,
+        voice,
+        speed,
+        text,
+        instruct: emotionEnabled && /instruct/i.test(model) ? mapped.instructions : '',
+        timeoutMs: ttsConfig.timeoutMs || 20000,
+        signal,
+        wsFactory,
+      })
+      return { audio, format: 'wav', provider: 'dashscope' }
+    }
+
+    // Route 2: CosyVoice official WebSocket protocol (`wss://dashscope.aliyuncs.com/api-ws/v1/inference`)
     if (isCosyVoice && !/^https?:\/\//i.test(endpoint)) {
       const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
       const audio = await synthesizeDashScopeCosyVoiceWss({
@@ -348,8 +490,9 @@ registerTtsProvider('dashscope', {
       return { audio, format, provider: 'dashscope' }
     }
 
-    // Route 2: HTTP REST (Qwen-TTS multimodal-generation OR explicit Workspace CosyVoice SpeechSynthesizer URL)
+    // Route 3: HTTP REST (Qwen-TTS multimodal-generation OR explicit Workspace CosyVoice SpeechSynthesizer URL)
     const sig = combineSignal(signal, ttsConfig.timeoutMs || 20000)
+    let httpEndpoint = endpoint
     let body
     if (isCosyVoice) {
       body = {
@@ -362,10 +505,10 @@ registerTtsProvider('dashscope', {
       }
       if (emotionEnabled && mapped.instructions) body.instruct = mapped.instructions
     } else {
-      if (!endpoint) {
-        endpoint = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
-      } else if (!/\/generation$/i.test(endpoint)) {
-        endpoint = `${endpoint.replace(/\/+$/, '')}/services/aigc/multimodal-generation/generation`
+      if (!httpEndpoint) {
+        httpEndpoint = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+      } else if (!/\/generation$/i.test(httpEndpoint)) {
+        httpEndpoint = `${httpEndpoint.replace(/\/+$/, '')}/services/aigc/multimodal-generation/generation`
       }
       format = 'wav'
       body = {
@@ -381,7 +524,7 @@ registerTtsProvider('dashscope', {
       }
     }
 
-    const resp = await fetchImpl(endpoint, {
+    const resp = await fetchImpl(httpEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

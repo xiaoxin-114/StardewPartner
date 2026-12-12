@@ -215,6 +215,55 @@ test('Multi-vendor TTS adapters support Doubao V1/V3, DashScope Qwen-TTS, OpenAI
   assert.equal(sentFrames[0].payload.model, 'cosyvoice-v3-flash')
   assert.equal(sentFrames[0].payload.parameters.voice, 'longanyang')
 
+  // 3c. DashScope Realtime WSS protocol (`qwen-audio-3.1-tts-flash` -> session.created -> session.update -> append/commit -> response.audio.delta -> WAV)
+  const rtSent = []
+  const dsRt = await getTtsProvider('dashscope').synthesize({
+    text: '百炼 Qwen-Audio 3.1 实时测试',
+    emotion: 'gentle',
+    emotionEnabled: true,
+    ttsConfig: { apiKey: 'dsk-rt', model: 'qwen-audio-3.1-tts-flash', voice: 'Cherry', speed: 1.0 },
+    wsFactory: async (url, opts) => {
+      assert.equal(url, 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-tts-flash')
+      assert.equal(opts.headers.Authorization, 'Bearer dsk-rt')
+      const listeners = { text: [], binary: [], close: [], error: [] }
+      return {
+        onText: fn => listeners.text.push(fn),
+        onBinary: fn => listeners.binary.push(fn),
+        onClose: fn => listeners.close.push(fn),
+        onError: fn => listeners.error.push(fn),
+        close() {},
+        drainInitial() {
+          setTimeout(() => {
+            for (const fn of listeners.text) fn(JSON.stringify({ type: 'session.created' }))
+          }, 2)
+        },
+        sendText(str) {
+          const ev = JSON.parse(str)
+          rtSent.push(ev)
+          if (ev.type === 'session.update') {
+            setTimeout(() => {
+              for (const fn of listeners.text) fn(JSON.stringify({ type: 'session.updated' }))
+            }, 2)
+          } else if (ev.type === 'input_text_buffer.commit') {
+            setTimeout(() => {
+              const pcm = Buffer.alloc(4800, 0x11)
+              for (const fn of listeners.text) {
+                fn(JSON.stringify({ type: 'response.audio.delta', delta: pcm.toString('base64') }))
+                fn(JSON.stringify({ type: 'response.done' }))
+              }
+            }, 2)
+          }
+        },
+      }
+    },
+  })
+  assert.equal(dsRt.provider, 'dashscope')
+  assert.equal(dsRt.format, 'wav')
+  assert.equal(dsRt.audio.subarray(0, 4).toString('ascii'), 'RIFF')
+  assert.equal(dsRt.audio.readUInt32LE(24), 24000) // 24kHz WAV header
+  assert.deepEqual(rtSent.map(e => e.type), ['session.update', 'input_text_buffer.append', 'input_text_buffer.commit'])
+  assert.equal(rtSent[0].session.voice, 'Cherry')
+
   // 4. OpenAI gpt-4o-mini-tts sends dynamic `instructions`
   let oaBody = null
   await getTtsProvider('openai').synthesize({

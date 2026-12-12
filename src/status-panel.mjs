@@ -245,8 +245,9 @@ const PANEL_HTML = `<!doctype html>
           <button type="button" class="sec mini" id="presetEdge">微软 Edge 神经语音（免费零Key）</button>
           <button type="button" class="sec mini" id="presetDoubaoV1">豆包 TTS V1（多情感）</button>
           <button type="button" class="sec mini" id="presetDoubaoV3">豆包 TTS V3（Seed-TTS 2.0）</button>
-          <button type="button" class="sec mini" id="presetDashscopeCosy">阿里云百炼 CosyVoice (WSS)</button>
-          <button type="button" class="sec mini" id="presetDashscope">阿里云百炼 Qwen-TTS (HTTP)</button>
+          <button type="button" class="sec mini" id="presetDashscopeRealtime">百炼 Qwen-Audio 3.1 (WSS)</button>
+          <button type="button" class="sec mini" id="presetDashscopeCosy">百炼 CosyVoice (WSS)</button>
+          <button type="button" class="sec mini" id="presetDashscope">百炼 Qwen3-TTS (HTTP)</button>
           <button type="button" class="sec mini" id="presetSilicon">硅基流动</button>
           <button type="button" class="sec mini" id="presetZhipu">智谱 BigModel</button>
           <button type="button" class="sec mini" id="presetLocal">本机 Whisper</button>
@@ -515,6 +516,19 @@ $('presetDoubaoV3').onclick = () => {
   syncProviderVisibility();
   $('saveMsg').style.color = 'var(--warn)';
   $('saveMsg').textContent = '已填入豆包 TTS V3 (Seed-TTS 2.0) 参数（填入 API Key / AppID 后点保存）';
+};
+$('presetDashscopeRealtime').onclick = () => {
+  $('asrProvider').value = 'dashscope';
+  $('asrBaseUrl').value = '';
+  $('asrModel').value = 'qwen3-asr-flash';
+  $('ttsProvider').value = 'dashscope';
+  $('ttsBaseUrl').value = '';
+  $('ttsModel').value = 'qwen-audio-3.1-tts-flash';
+  $('ttsVoice').value = 'Cherry';
+  $('ttsFormat').value = 'wav';
+  syncProviderVisibility();
+  $('saveMsg').style.color = 'var(--warn)';
+  $('saveMsg').textContent = '已填入百炼 qwen-audio-3.1-tts-flash Realtime WSS 参数（自动走 wss://dashscope.aliyuncs.com/api-ws/v1/realtime，填入 DashScope API Key 后点保存）';
 };
 $('presetDashscopeCosy').onclick = () => {
   $('asrProvider').value = 'dashscope';
