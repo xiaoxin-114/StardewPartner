@@ -90,7 +90,7 @@ export function createStardewTools(runtimeOrGetter) {
 
     makeTool({
       name: 'stardew_observe_game',
-      description: '实时查询当前运行中的星露谷存档状态（金币、体力、生命、位置、日期时间、背包、商店菜单与真购买价、当前地图作物、农场建筑、NPC好感度与今日送礼）。若游戏未开或处于标题页，返回原因与最近缓存档案。',
+      description: '实时查询当前运行中的星露谷存档状态（金币、体力、生命、位置、日期时间、天气、背包、商店菜单与真购买价、当前地图作物、农场建筑、NPC好感度与今日送礼）。若游戏未开或处于标题页，返回原因与最近缓存档案。',
       parameters: {
         properties: {
           fields: {
@@ -99,7 +99,7 @@ export function createStardewTools(runtimeOrGetter) {
               type: 'string',
               enum: [...OBSERVATION_FIELDS],
             },
-            description: '按需读取的实时字段：balance(金币)、energy(体力)、health(生命)、game_clock(日期时间)、location(位置)、inventory(背包)、shop(商店库存与购买价)、crops(当前地图作物)、farm(农场建筑)、npcs(NPC好感度/心数/位置/今日是否对话与送礼)。',
+            description: '按需读取的实时字段：balance(金币)、energy(体力)、health(生命)、game_clock(日期时间)、weather(天气)、location(位置)、inventory(背包)、shop(商店库存与购买价)、crops(当前地图作物)、farm(农场建筑)、npcs(NPC好感度/心数/位置/今日是否对话与送礼)。',
           },
         },
         required: ['fields'],

@@ -69,7 +69,7 @@ function startFakeModV120Server() {
             Money: 4200,
             Location: 'SeedShop',
           },
-          GameState: { Year: 1, Season: 'spring', DayOfMonth: 16, Time: 1130 },
+          GameState: { Year: 1, Season: 'spring', DayOfMonth: 16, Time: 1130, Weather: 'Raining' },
           CurrentMenuData: {
             type: 'ShopMenu',
             shopMenuData: [{ name: 'Strawberry Seeds', price: 100 }],
@@ -124,16 +124,20 @@ test('GameSource integrates StarDojo Mod v1.2.0 get_config, set_config (<256B), 
     assert.equal(srv.getConfig().time_push_step_minutes, 60)
     assert.equal(srv.getConfig().low_health_ratio, 0.25)
 
-    // 2. Observe returns SaveFolderName identity (no SMAPI log!), real shop price, MaxHealth/MaxStamina & NPC hearts
-    const obs = await game.observe(['balance', 'energy', 'health', 'location', 'game_clock', 'shop', 'npcs'])
+    // 2. Observe returns SaveFolderName identity (no SMAPI log!), real shop price, MaxHealth/MaxStamina, Weather & NPC hearts
+    const obs = await game.observe(['balance', 'energy', 'health', 'location', 'game_clock', 'weather', 'shop', 'npcs'])
     assert.equal(obs.identity.status, 'loaded')
     assert.equal(obs.identity.directory_name, 'XiaoXin_9988')
     assert.equal(obs.data.max_energy, 270)
     assert.equal(obs.data.max_health, 100)
+    assert.equal(obs.data.weather, 'Raining')
     assert.equal(obs.data.shop.items[0].price, 100)
     assert.equal(obs.data.npcs[0].name, 'Abigail')
     assert.equal(obs.data.npcs[0].hearts, 3)
     assert.equal(obs.data.npcs[0].gifts_today, 1)
+
+    const snap = await runtime.getQuickVoiceContextSnapshot({ maxAgeMs: 0, timeoutMs: 2000 })
+    assert.match(snap, /天气:下雨/)
 
     // 3. On-demand capture_screenshot%1024 works without ScreenShot in observe_v2
     const shot = await runtime.getScreenshot({ target: 'current' })

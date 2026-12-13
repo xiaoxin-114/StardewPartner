@@ -14,7 +14,7 @@ export const OBSERVE_REQUEST = Buffer.from('observe_v2%3', 'ascii')
 export const FRAME_END = Buffer.from('<EOF>', 'ascii')
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const OBSERVATION_FIELDS = new Set([
-  'balance', 'energy', 'health', 'inventory', 'game_clock', 'location', 'shop', 'crops', 'farm', 'npcs',
+  'balance', 'energy', 'health', 'inventory', 'game_clock', 'weather', 'location', 'shop', 'crops', 'farm', 'npcs',
 ])
 
 const LOG_LOADED_RE = /Context: loaded save ['"](?<directory>.+?)['"](?:[.,; ]|$)/
@@ -194,6 +194,12 @@ export function projectObservation(raw, fields) {
       && isInt(time, 600, 2600) && time % 100 < 60 && time % 10 === 0
     ) {
       result.game_clock = { year, season, day, time_hhmm: time }
+    }
+  }
+  if (fieldSet.has('weather')) {
+    const weather = plainText(clock.Weather || raw?.Weather)
+    if (weather) {
+      result.weather = weather
     }
   }
   if (fieldSet.has('inventory') && Array.isArray(player.Inventory)) {

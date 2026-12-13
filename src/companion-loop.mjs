@@ -169,7 +169,7 @@ export class StardewRuntime {
     if (!isFresh && typeof this.game.observe === 'function') {
       try {
         const fetched = await Promise.race([
-          this.game.observe(['game_clock', 'location', 'balance', 'energy', 'health']),
+          this.game.observe(['game_clock', 'weather', 'location', 'balance', 'energy', 'health']),
           new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs)),
         ])
         if (fetched?.data) {
@@ -188,6 +188,11 @@ export class StardewRuntime {
     if (!d) return ''
     const parts = []
     if (d.game_clock) parts.push(`时间:${formatClock(d.game_clock)}`)
+    if (d.weather) {
+      const wMap = { sunny: '晴天', clear: '晴天', raining: '下雨', rain: '下雨', snowing: '下雪', snow: '下雪', storm: '雷雨', stormy: '雷雨', wind: '大风', windy: '大风' }
+      const wLabel = wMap[String(d.weather).toLowerCase()] || d.weather
+      parts.push(`天气:${wLabel}`)
+    }
     if (d.location) parts.push(`地点:${d.location}`)
     if (d.balance != null) parts.push(`金币:${d.balance}G`)
     if (d.energy != null) parts.push(`体力:${d.energy}${d.max_energy ? `/${d.max_energy}` : ''}`)
@@ -1145,7 +1150,7 @@ export class StardewRuntime {
     let observed
     try {
       observed = await this.game.observeWithScreenshot(
-        ['location', 'game_clock', 'balance', 'energy', 'health', 'shop'],
+        ['location', 'game_clock', 'weather', 'balance', 'energy', 'health', 'shop'],
         { background: true, includeScreenshot: wantShot },
       )
     } catch (err) {
