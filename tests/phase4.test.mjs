@@ -18,6 +18,7 @@ import {
   parseLeadingEmotionTag,
 } from '../src/voice/emotion.mjs'
 import { VoiceController } from '../src/voice/voice-controller.mjs'
+import { WinPlaybackClient } from '../src/voice/win-playback-client.mjs'
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'stardew-phase4-'))
@@ -549,4 +550,29 @@ test('runHostVisionAnalysis surfaces DSH llm.stream finish error chunks instead 
   )
   assert.equal(capturedOpts.reasoningEffort, 'off')
   assert.equal(capturedOpts.maxTokens, 1024)
+})
+
+test('WinPlaybackClient.dispose() does not throw uncaught EPIPE when stdin fails during shutdown', () => {
+  const client = new WinPlaybackClient({ platform: 'win32' })
+  let killed = false
+  let endedWith = ''
+  client._proc = {
+    killed: false,
+    stdin: {
+      destroyed: false,
+      writable: true,
+      end(data, cb) {
+        endedWith = data
+        cb?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+      },
+      write(_data, cb) {
+        cb?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+      },
+    },
+    kill() { killed = true },
+  }
+  assert.doesNotThrow(() => client.dispose())
+  assert.equal(endedWith, 'QUIT\n')
+  assert.equal(client._proc, null)
+  assert.equal(killed, false)
 })

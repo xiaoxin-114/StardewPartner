@@ -48,6 +48,10 @@ export class WinPlaybackClient {
           windowsHide: true,
         })
         this._proc = child
+        // Prevent uncaught EPIPE crashes if PowerShell exits while writes are in flight (e.g. during plugin disable/dispose)
+        child.stdin?.on('error', () => {})
+        child.stdout?.on('error', () => {})
+        child.stderr?.on('error', () => {})
         let resolved = false
         const done = (ok) => {
           if (resolved) return
@@ -99,9 +103,15 @@ export class WinPlaybackClient {
   }
 
   _send(line) {
-    if (this._proc && !this._proc.killed && this._proc.stdin?.writable) {
-      this._proc.stdin.write(`${line}\n`)
-      return true
+    if (this._proc && !this._proc.killed && this._proc.stdin && !this._proc.stdin.destroyed && this._proc.stdin.writable) {
+      try {
+        this._proc.stdin.write(`${line}\n`, () => {
+          // Ignore async EPIPE/broken-pipe errors when helper exits concurrently
+        })
+        return true
+      } catch {
+        return false
+      }
     }
     return false
   }
@@ -202,12 +212,23 @@ export class WinPlaybackClient {
 
   dispose() {
     this._disposed = true
-    this._send('QUIT')
-    this.stop()
-    if (this._proc) {
-      try { this._proc.kill() } catch { /* ignore */ }
-      this._proc = null
+    for (const [id, waiter] of this._pending) {
+      waiter.resolve({ aborted: true })
+      this._pending.delete(id)
     }
+    const proc = this._proc
+    this._proc = null
     this._readyPromise = null
+    if (proc) {
+      try {
+        if (proc.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+          proc.stdin.end('QUIT\n', () => {})
+        }
+      } catch { /* ignore */ }
+      const forceKill = setTimeout(() => {
+        try { if (!proc.killed) proc.kill() } catch { /* ignore */ }
+      }, 150)
+      forceKill.unref?.()
+    }
   }
 }

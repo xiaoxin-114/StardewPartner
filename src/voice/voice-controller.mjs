@@ -217,6 +217,8 @@ export class VoiceController {
         windowsHide: true,
       })
       this._helperProc = child
+      child.stdout?.on('error', () => {})
+      child.stderr?.on('error', () => {})
       this.helperRunning = true
       this.lastError = null
 
