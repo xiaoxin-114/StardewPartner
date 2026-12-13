@@ -6,7 +6,7 @@ import test from 'node:test'
 
 import { StardewRuntime } from '../src/companion-loop.mjs'
 import { buildPersonaAddon, ConfigManager, normalizeConfig } from '../src/config.mjs'
-import { OBSERVATION_FIELDS, projectObservation } from '../src/game-source.mjs'
+import { extractScreenshotPng, OBSERVATION_FIELDS, projectObservation } from '../src/game-source.mjs'
 import { Store } from '../src/store.mjs'
 import { createStardewVisionTools } from '../src/tools.mjs'
 import { getAsrProvider } from '../src/voice/asr-providers.mjs'
@@ -493,4 +493,27 @@ test('v0.6.1 OBSERVATION_FIELDS includes energy/health, pollSeconds allows 0, re
   assert.equal(capturedBody.messages[0].role, 'system')
   assert.match(capturedBody.messages[0].content, /阿比盖尔/)
   assert.equal(capturedBody.asr_options.language, 'zh')
+})
+
+test('extractScreenshotPng decodes real StarDojo MetaData.ViewportSize for arbitrary window sizes and detects all-zero buffer', () => {
+  // Real StarDojo sends MetaData.ViewportSize = [w, h] (e.g. non-standard windowed 1916x1017 or 160x90)
+  const w = 160
+  const h = 92
+  const rgba = Buffer.alloc(w * h * 4, 128)
+  const shot = extractScreenshotPng({
+    MetaData: { ViewportSize: [w, h] },
+    ScreenShot: rgba.toString('base64'),
+  })
+  assert.ok(shot)
+  assert.equal(shot.width, 80)
+  assert.equal(shot.height, 46)
+  assert.equal(shot.allZero, false)
+  assert.ok(shot.png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+
+  const blackShot = extractScreenshotPng({
+    MetaData: { ViewportSize: [w, h] },
+    ScreenShot: Buffer.alloc(w * h * 4, 0).toString('base64'),
+  })
+  assert.ok(blackShot)
+  assert.equal(blackShot.allZero, true)
 })

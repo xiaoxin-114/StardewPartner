@@ -343,8 +343,9 @@ export function encodeRgbaPng(rgba, width, height, { downsample = 2 } = {}) {
 }
 
 export function extractScreenshotPng(raw, { downsample = 2 } = {}) {
-  const encoded = raw?.ScreenShot || raw?.Screenshot || raw?.screenshot
-  if (typeof encoded !== 'string' || encoded.length < 32) return null
+  const rawEncoded = raw?.ScreenShot || raw?.Screenshot || raw?.screenshot
+  if (typeof rawEncoded !== 'string' || rawEncoded.length < 32) return null
+  const encoded = rawEncoded.startsWith('data:') ? rawEncoded.slice(rawEncoded.indexOf(',') + 1) : rawEncoded
   const blob = Buffer.from(encoded, 'base64')
   if (blob.length === 0) return null
   if (blob.length >= 24 && blob.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
@@ -354,17 +355,34 @@ export function extractScreenshotPng(raw, { downsample = 2 } = {}) {
     return { png: blob, width, height, hash }
   }
   const meta = raw?.MetaData && typeof raw.MetaData === 'object' ? raw.MetaData : {}
-  let width = Number.isInteger(meta.ScreenWidth) ? meta.ScreenWidth : 1280
-  let height = Number.isInteger(meta.ScreenHeight) ? meta.ScreenHeight : 720
+  const vp = Array.isArray(meta.ViewportSize) && meta.ViewportSize.length >= 2 ? meta.ViewportSize : null
+  let width = (vp && Number.isInteger(vp[0]) && vp[0] > 0)
+    ? vp[0]
+    : (Number.isInteger(meta.ScreenWidth) && meta.ScreenWidth > 0 ? meta.ScreenWidth : 1280)
+  let height = (vp && Number.isInteger(vp[1]) && vp[1] > 0)
+    ? vp[1]
+    : (Number.isInteger(meta.ScreenHeight) && meta.ScreenHeight > 0 ? meta.ScreenHeight : 720)
   if (blob.length !== width * height * 4) {
-    const fallback = [[1280, 720], [1920, 1080], [2560, 1440], [800, 600]]
-      .find(([w, h]) => blob.length === w * h * 4)
+    const fallback = [
+      [1280, 720], [1920, 1080], [2560, 1440], [2560, 1600],
+      [3840, 2160], [3440, 1440], [1920, 1200], [1600, 900],
+      [1440, 900], [1366, 768], [800, 600],
+    ].find(([w, h]) => blob.length === w * h * 4)
     if (!fallback) return null
     ;[width, height] = fallback
   }
-  const { png, width: outW, height: outH } = encodeRgbaPng(blob, width, height, { downsample })
+  // Check if StarDojo left the RGBA buffer completely zeroed (happens if game Zoom != 100%)
+  let allZero = true
+  for (let i = 0; i < blob.length; i += 64) {
+    if (blob[i] !== 0) {
+      allZero = false
+      break
+    }
+  }
+  const effectiveDownsample = downsample === 2 && width >= 2400 ? 3 : downsample
+  const { png, width: outW, height: outH } = encodeRgbaPng(blob, width, height, { downsample: effectiveDownsample })
   const hash = createHash('sha256').update(png).digest('hex')
-  return { png, width: outW, height: outH, hash }
+  return { png, width: outW, height: outH, hash, allZero }
 }
 
 export class GameSource {
@@ -544,9 +562,20 @@ export class GameSource {
   async observeWithScreenshot(fields, { background = false, downsample = 2, includeScreenshot = true } = {}) {
     const { observation, frame } = await this._observeRaw(fields, { background })
     const playerName = plainText(frame?.Player?.Name)
+    const screenshot = includeScreenshot ? extractScreenshotPng(frame, { downsample }) : null
+    const screenshotDiag = (includeScreenshot && !screenshot)
+      ? {
+          has_field: typeof (frame?.ScreenShot || frame?.Screenshot || frame?.screenshot) === 'string',
+          encoded_len: typeof (frame?.ScreenShot || frame?.Screenshot || frame?.screenshot) === 'string'
+            ? (frame?.ScreenShot || frame?.Screenshot || frame?.screenshot).length
+            : 0,
+          viewport_size: frame?.MetaData?.ViewportSize || null,
+        }
+      : null
     return {
       observation,
-      screenshot: includeScreenshot ? extractScreenshotPng(frame, { downsample }) : null,
+      screenshot,
+      screenshotDiag,
       playerName,
     }
   }

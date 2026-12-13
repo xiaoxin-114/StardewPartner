@@ -558,9 +558,18 @@ export class StardewRuntime {
       if (ident.status !== 'loaded' || !profile) {
         throw new DomainError('unavailable', '当前未进入游戏存档，无法获取实时画面截图。')
       }
-      const { observation, screenshot } = await this.game.observeWithScreenshot(['location', 'game_clock'], { background: false })
+      const { observation, screenshot, screenshotDiag } = await this.game.observeWithScreenshot(['location', 'game_clock'], { background: false, includeScreenshot: true })
       if (!screenshot) {
-        throw new DomainError('unavailable', '当前 StarDojo 观察帧未包含截图数据。')
+        const diag = screenshotDiag
+          ? `（hasField=${screenshotDiag.has_field}, base64Len=${screenshotDiag.encoded_len}, viewport=${JSON.stringify(screenshotDiag.viewport_size)}）`
+          : ''
+        throw new DomainError('unavailable', `当前 StarDojo 观察帧未包含可用截图数据${diag}。`)
+      }
+      if (screenshot.allZero) {
+        throw new DomainError(
+          'unavailable',
+          '当前 StarDojo 返回了全黑空画面（常见原因：星露谷游戏内缩放比例不是 100%，导致原版 StarDojo 截屏缓冲区尺寸不匹配）。可在游戏设置中将缩放调回 100% 后重试。',
+        )
       }
       return {
         status: 'ok',
