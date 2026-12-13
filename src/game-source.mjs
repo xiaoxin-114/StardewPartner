@@ -14,7 +14,7 @@ export const OBSERVE_REQUEST = Buffer.from('observe_v2%3', 'ascii')
 export const FRAME_END = Buffer.from('<EOF>', 'ascii')
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const OBSERVATION_FIELDS = new Set([
-  'balance', 'energy', 'health', 'inventory', 'game_clock', 'location', 'shop', 'crops', 'farm',
+  'balance', 'energy', 'health', 'inventory', 'game_clock', 'location', 'shop', 'crops', 'farm', 'npcs',
 ])
 
 const LOG_LOADED_RE = /Context: loaded save ['"](?<directory>.+?)['"](?:[.,; ]|$)/
@@ -216,10 +216,32 @@ export function projectObservation(raw, fields) {
     for (const item of stock.slice(0, 100)) {
       if (item && typeof item === 'object') {
         const name = plainText(item.name)
-        if (name) items.push({ name })
+        if (!name) continue
+        const entry = { name }
+        if (isInt(item.price, 0)) entry.price = item.price
+        items.push(entry)
       }
     }
     result.shop = { location, is_open: menu.type === 'ShopMenu', items }
+  }
+  if (fieldSet.has('npcs') && Array.isArray(raw?.NPCs)) {
+    const items = []
+    for (const npc of raw.NPCs.slice(0, 80)) {
+      if (!npc || typeof npc !== 'object') continue
+      const name = plainText(npc.Name)
+      if (!name) continue
+      const friendship = Number.isInteger(npc.Friendship) ? npc.Friendship : 0
+      const entry = {
+        name,
+        location: plainText(npc.Location),
+        friendship,
+        hearts: Math.floor(friendship / 250),
+      }
+      if (typeof npc.isTalked === 'boolean') entry.is_talked = npc.isTalked
+      if (Number.isInteger(npc.GiftsToday)) entry.gifts_today = npc.GiftsToday
+      items.push(entry)
+    }
+    result.npcs = items
   }
   if (fieldSet.has('crops') && location && Array.isArray(raw?.Crops)) {
     const items = []
@@ -400,6 +422,9 @@ export class GameSource {
     this.probeTimeoutMs = probeTimeoutMs
     this.maxBytes = maxBytes
     this._identity = new SmapiIdentity(logPath || defaultSmapiPath())
+    this._modIdentity = null // Optional identity updated directly from Mod v1.2.0 SaveFolderName / event pushes
+    this._modGeneration = 0
+    this.modCapabilities = null // Populated via get_config% when talking to Mod v1.2.0+
     this._locked = false
     this._waiters = []
     this._foregroundWaiters = 0
@@ -416,8 +441,52 @@ export class GameSource {
     }
   }
 
+  /** Update live save identity directly from Mod v1.2.0 SaveFolderName / save_loaded / returned_to_title push. */
+  updateModIdentity({ status, directoryName = null, bumpEpoch = false } = {}) {
+    if (status === 'title') {
+      this._modGeneration += 1
+      this._modIdentity = {
+        status: 'title',
+        directory_name: null,
+        epoch: this._modGeneration,
+        marker: `mod:${this._modGeneration}`,
+        generation: `mod:${this._modGeneration}`,
+      }
+      return this._modIdentity
+    }
+    if (status === 'loaded' && directoryName) {
+      const clean = String(directoryName).trim()
+      if (!clean) return this._modIdentity
+      const changed = !this._modIdentity || this._modIdentity.status !== 'loaded' || this._modIdentity.directory_name !== clean
+      if (changed || bumpEpoch) {
+        this._modGeneration += 1
+        this._modIdentity = {
+          status: 'loaded',
+          directory_name: clean,
+          epoch: this._modGeneration,
+          marker: `mod:${this._modGeneration}`,
+          generation: `mod:${this._modGeneration}`,
+        }
+      }
+      return this._modIdentity
+    }
+    return this._modIdentity
+  }
+
   identity() {
-    return this._identity.read()
+    const smapi = this._identity.read()
+    // Prefer SMAPI log when present; fall back to Mod v1.2.0 SaveFolderName / push identity (e.g. if SMAPI log path unavailable or push arrived first)
+    if (this._modIdentity) {
+      if (smapi.status === 'unknown') return { ...this._modIdentity }
+      if (this._modIdentity.status === 'title' && smapi.status === 'loaded') {
+        // Keep SMAPI unless mod explicitly pushed title more recently? Respect mod push for title when mod v1.2.0 active
+        return { ...this._modIdentity }
+      }
+      if (this._modIdentity.status === 'loaded' && smapi.status !== 'loaded') {
+        return { ...this._modIdentity }
+      }
+    }
+    return smapi
   }
 
   async reachable() {
@@ -455,8 +524,8 @@ export class GameSource {
     }
   }
 
-  async _readFrame() {
-    const rawBuf = await new Promise((resolve, reject) => {
+  async _sendRawCommand(cmdBuffer, { timeoutMs = this.timeoutMs } = {}) {
+    return new Promise((resolve, reject) => {
       const chunks = []
       let total = 0
       let connected = false
@@ -469,10 +538,10 @@ export class GameSource {
         if (err) reject(err)
         else resolve(value)
       }
-      socket.setTimeout(this.timeoutMs)
+      socket.setTimeout(timeoutMs)
       socket.once('connect', () => {
         connected = true
-        socket.write(OBSERVE_REQUEST)
+        socket.write(cmdBuffer)
       })
       socket.on('data', (chunk) => {
         total += chunk.length
@@ -502,6 +571,10 @@ export class GameSource {
         finish(new SourceError('unavailable', 'StarDojo 连接中断', { retryable: true, cause: 'connection_error' }))
       })
     })
+  }
+
+  async _readFrame() {
+    const rawBuf = await this._sendRawCommand(OBSERVE_REQUEST, { timeoutMs: this.timeoutMs })
 
     let payload
     try {
@@ -512,7 +585,120 @@ export class GameSource {
     if (!payload || typeof payload !== 'object' || !payload.Player || typeof payload.Player !== 'object') {
       throw new SourceError('unavailable', 'StarDojo 缺少玩家观察', { retryable: true })
     }
+    const saveFolder = plainText(payload.SaveFolderName || payload.MetaData?.SaveFolderName)
+    if (saveFolder) {
+      this.updateModIdentity({ status: 'loaded', directoryName: saveFolder })
+    }
     return payload
+  }
+
+  /** Probe Mod v1.2.0+ capabilities via `get_config%` (gracefully returns null on legacy StarDojo). */
+  async getModConfig({ timeoutMs = 2000 } = {}) {
+    await this._acquireLock()
+    try {
+      const rawBuf = await this._sendRawCommand(Buffer.from('get_config%', 'ascii'), { timeoutMs })
+      const parsed = JSON.parse(rawBuf.toString('utf8'))
+      if (parsed && parsed.ok && Array.isArray(parsed.capabilities)) {
+        this.modCapabilities = {
+          mod_version: String(parsed.mod_version || '1.2.0'),
+          capabilities: parsed.capabilities,
+          supportsCaptureScreenshot: parsed.capabilities.includes('capture_screenshot'),
+          supportsHotConfig: parsed.capabilities.includes('set_config'),
+          supportsEventPush: parsed.capabilities.includes('game_event_push'),
+          config: parsed.config || {},
+        }
+        return this.modCapabilities
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      this._releaseLock()
+    }
+  }
+
+  /**
+   * Push hot-reloadable runtime config to Mod v1.2.0+ via `set_config%<base64_json>`.
+   * Splits into compact chunks if needed so each TCP write stays strictly under ModEntry's 256-byte read buffer.
+   */
+  async setModConfig(partialConfig = {}, { timeoutMs = 2500 } = {}) {
+    const entries = Object.entries(partialConfig).filter(([, v]) => v !== undefined)
+    if (entries.length === 0) return { ok: true, skipped: true }
+
+    const batches = []
+    let cur = {}
+    for (const [k, v] of entries) {
+      const trial = { ...cur, [k]: v }
+      const cmdLen = 'set_config%'.length + Buffer.from(JSON.stringify(trial), 'utf8').toString('base64').length
+      if (cmdLen > 240 && Object.keys(cur).length > 0) {
+        batches.push(cur)
+        cur = { [k]: v }
+      } else {
+        cur = trial
+      }
+    }
+    if (Object.keys(cur).length > 0) batches.push(cur)
+
+    await this._acquireLock()
+    try {
+      let lastRes = null
+      for (const batch of batches) {
+        const b64 = Buffer.from(JSON.stringify(batch), 'utf8').toString('base64')
+        const rawBuf = await this._sendRawCommand(Buffer.from(`set_config%${b64}`, 'ascii'), { timeoutMs })
+        const parsed = JSON.parse(rawBuf.toString('utf8'))
+        if (!parsed || !parsed.ok) {
+          throw new SourceError('unavailable', parsed?.error || 'Mod set_config 返回失败')
+        }
+        lastRes = parsed
+        if (this.modCapabilities && parsed.config) {
+          this.modCapabilities.config = parsed.config
+        }
+      }
+      return lastRes
+    } finally {
+      this._releaseLock()
+    }
+  }
+
+  /**
+   * On-demand 1-frame screenshot via Mod v1.2.0+ `capture_screenshot%<maxWidth>`.
+   * Returns `{ png: Buffer, mediaType, width, height, hash, path }` or null if Mod does not support it.
+   */
+  async captureScreenshot({ maxWidth = 1280, timeoutMs = 8000 } = {}) {
+    const clampedW = Math.max(480, Math.min(2560, Math.trunc(Number(maxWidth) || 1280)))
+    await this._acquireLock()
+    try {
+      const rawBuf = await this._sendRawCommand(Buffer.from(`capture_screenshot%${clampedW}`, 'ascii'), { timeoutMs })
+      const text = rawBuf.toString('utf8').trim()
+      if (!text.startsWith('{')) return null
+      const parsed = JSON.parse(text)
+      if (!parsed || typeof parsed !== 'object') return null
+      if (parsed.ok === false) {
+        throw new SourceError('unavailable', `Mod 按需截屏失败：${parsed.error || '未知错误'}`)
+      }
+      if (!parsed.ok || typeof parsed.data !== 'string' || parsed.data.length < 32) {
+        return null
+      }
+      const imgBuf = Buffer.from(parsed.data, 'base64')
+      const fmt = String(parsed.format || 'png').toLowerCase()
+      const mediaType = (fmt === 'jpg' || fmt === 'jpeg') ? 'image/jpeg' : 'image/png'
+      const hash = createHash('sha256').update(imgBuf).digest('hex')
+      return {
+        png: imgBuf,
+        mediaType,
+        format: fmt === 'jpg' || fmt === 'jpeg' ? 'jpg' : 'png',
+        width: Number(parsed.width) || 0,
+        height: Number(parsed.height) || 0,
+        hash,
+        path: parsed.path || null,
+        allZero: false,
+      }
+    } catch (err) {
+      if (err instanceof SourceError) throw err
+      return null
+    } finally {
+      this._releaseLock()
+    }
   }
 
   async _observeRaw(fields, { background = false } = {}) {
@@ -541,7 +727,8 @@ export class GameSource {
         const frame = await this._readFrame()
         const observed_at = new Date().toISOString()
         const after = this.identity()
-        if (after.status !== before.status || after.directory_name !== before.directory_name || after.generation !== before.generation) {
+        const initialModDiscovery = before.status === 'unknown' && after.status === 'loaded'
+        if (!initialModDiscovery && (after.status !== before.status || after.directory_name !== before.directory_name || after.generation !== before.generation)) {
           throw new SourceError('context_changed', '读取期间存档状态发生变化，请重新查询', { retryable: true })
         }
         const { data, missing } = projectObservation(frame, fields)

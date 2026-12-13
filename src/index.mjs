@@ -131,7 +131,7 @@ async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverrid
   return text.trim()
 }
 
-export async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpec }) {
+export async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpec, maxTokens = 1024 }) {
   const llm = getOptionalService(ctx, 'llm')
   if (!llm || typeof llm.stream !== 'function') {
     throw new Error('当前 DSH 宿主未提供 llm 服务，无法调用视觉副模型。')
@@ -171,7 +171,7 @@ export async function runHostVisionAnalysis(ctx, { attachment, question, meta, m
         },
       ],
       temperature: 0.2,
-      maxTokens: 1024,
+      ...(maxTokens != null ? { maxTokens } : {}),
       signal: controller.signal,
     })
     for await (const chunk of stream) {
@@ -580,6 +580,7 @@ export function apply(ctx, pluginConfig = {}) {
       } else {
         void runtime.pollOnce().catch(() => undefined)
       }
+      void runtime.syncModConfig({ silent: true }).catch(() => undefined)
       scheduleNextPoll()
     }, 1500)
 

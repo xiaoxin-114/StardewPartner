@@ -69,6 +69,8 @@ export class StardewRuntime {
     this.memoryExtractor = null
     this.visionAnalyzer = null
     this.lastGamePushEvent = null
+    this.lastModSync = null
+    this._modConfigSynced = false
     this._pushPollTimer = null
     this._lastQuickObsAt = 0
 
@@ -92,7 +94,54 @@ export class StardewRuntime {
         timeoutMs: cfg.game.timeoutMs,
         probeTimeoutMs: cfg.game.probeTimeoutMs,
       })
+      void this.syncModConfig({ silent: true }).catch(() => undefined)
     })
+  }
+
+  /** Push current `game.mod` & panel callback URL to Mod v1.2.0+ via `set_config%<base64_json>`. */
+  async syncModConfig({ silent = false } = {}) {
+    if (typeof this.game.setModConfig !== 'function') {
+      return { ok: false, unsupported: true, message: '当前 GameSource 不支持热配置同步' }
+    }
+    const cfg = this.configManager.get()
+    const modCfg = cfg.game?.mod || {}
+    const panelHost = cfg.panel?.host === '0.0.0.0' ? '127.0.0.1' : (cfg.panel?.host || '127.0.0.1')
+    const panelPort = cfg.panel?.port || 8766
+    try {
+      if (!this.game.modCapabilities && typeof this.game.getModConfig === 'function') {
+        const caps = await this.game.getModConfig({ timeoutMs: 1800 })
+        if (!caps?.supportsHotConfig) {
+          this.lastModSync = { ok: false, unsupported: true, at: isoNow(this.now()), message: '未检测到新版 Mod（v1.2.0+）或游戏暂停中' }
+          return this.lastModSync
+        }
+      }
+      if (this.game.modCapabilities && !this.game.modCapabilities.supportsHotConfig) {
+        return { ok: false, unsupported: true, message: '当前 Mod 不支持 set_config 热更新' }
+      }
+      const res = await this.game.setModConfig({
+        sample_rate: modCfg.sampleRate ?? 0,
+        push_enabled: modCfg.pushEnabled !== false,
+        push_url: `http://${panelHost}:${panelPort}/api/game-event`,
+        time_push_step_minutes: modCfg.timePushStepMinutes ?? 30,
+        low_health_ratio: modCfg.lowHealthRatio ?? 0.35,
+      })
+      this._modConfigSynced = true
+      this.lastModSync = {
+        ok: true,
+        at: isoNow(this.now()),
+        config: res?.config || null,
+        mod_version: this.game.modCapabilities?.mod_version || '1.2.0',
+      }
+      return this.lastModSync
+    } catch (err) {
+      this.lastModSync = {
+        ok: false,
+        at: isoNow(this.now()),
+        message: err?.message || '同步 Mod 配置失败',
+      }
+      if (!silent) return this.lastModSync
+      return this.lastModSync
+    }
   }
 
   dispose() {
@@ -558,6 +607,43 @@ export class StardewRuntime {
       if (ident.status !== 'loaded' || !profile) {
         throw new DomainError('unavailable', '当前未进入游戏存档，无法获取实时画面截图。')
       }
+      const maxWidth = this.configManager.get().vision?.screenshotMaxWidth || 1280
+
+      // Preferred path (Mod v1.2.0+): single on-demand GPU-downscaled frame via `capture_screenshot%<maxWidth>`
+      if (typeof this.game.captureScreenshot === 'function') {
+        const directShot = await this.game.captureScreenshot({ maxWidth })
+        if (directShot) {
+          let loc = this._lastObs?.data?.location || null
+          let clock = this._lastObs?.data?.game_clock || null
+          const isStale = !this._lastObs || (this.now().getTime() - this._lastQuickObsAt > 15000)
+          if (isStale && typeof this.game.observe === 'function') {
+            try {
+              const metaObs = await this.game.observe(['location', 'game_clock'])
+              if (metaObs?.data) {
+                loc = metaObs.data.location || loc
+                clock = metaObs.data.game_clock || clock
+              }
+            } catch {
+              // keep cached metadata if lightweight observe times out
+            }
+          }
+          const ext = directShot.format === 'jpg' ? 'jpg' : 'png'
+          return {
+            status: 'ok',
+            source: 'live',
+            capture_mode: 'mod_on_demand',
+            width: directShot.width,
+            height: directShot.height,
+            location: loc,
+            game_clock_text: formatClock(clock),
+            pngBuffer: directShot.png,
+            mediaType: directShot.mediaType || 'image/png',
+            name: `stardew-live-${Date.now()}.${ext}`,
+          }
+        }
+      }
+
+      // Legacy fallback: StarDojo v1.0/v1.1 embedded RGBA inside `observe_v2%3`
       const { observation, screenshot, screenshotDiag } = await this.game.observeWithScreenshot(['location', 'game_clock'], { background: false, includeScreenshot: true })
       if (!screenshot) {
         const diag = screenshotDiag
@@ -574,11 +660,13 @@ export class StardewRuntime {
       return {
         status: 'ok',
         source: 'live',
+        capture_mode: 'legacy_observe',
         width: screenshot.width,
         height: screenshot.height,
         location: observation.data.location || null,
         game_clock_text: formatClock(observation.data.game_clock),
         pngBuffer: screenshot.png,
+        mediaType: 'image/png',
         name: `stardew-live-${Date.now()}.png`,
       }
     }
@@ -600,28 +688,160 @@ export class StardewRuntime {
       game_clock_text: formatDateIndex(row.game_date_index, row.game_time_hhmm),
       file_path: row.file_path,
       pngBuffer,
+      mediaType: row.file_path.endsWith('.jpg') || row.file_path.endsWith('.jpeg') ? 'image/jpeg' : 'image/png',
       name: path.basename(row.file_path),
     }
   }
 
   /**
-   * Receiver for lightweight real-time push events from a future C# SMAPI StarDojo Mod
-   * (e.g. Warped / MenuChanged / TimeChanged / DayStarted) to trigger immediate observation.
+   * Receiver for real-time push events from StarDojo Mod v1.2.0+ (`POST /api/game-event`).
+   * Directly ingests the lightweight snapshot (save_folder, time_hhmm, location, money, health, stamina, weather, menu_type)
+   * without triggering an extra TCP round-trip, enabling true zero-poll low-stutter companion play!
    */
   handleGameEventPush(payload = {}) {
     const kind = String(payload?.event || payload?.type || 'unknown').trim().slice(0, 64)
+    const now = this.now()
     this.lastGamePushEvent = {
       event: kind,
       location: payload?.location || null,
-      received_at: isoNow(this.now()),
+      time_hhmm: Number.isInteger(payload?.time_hhmm) ? payload.time_hhmm : null,
+      received_at: isoNow(now),
     }
+
+    if (kind === 'returned_to_title') {
+      if (typeof this.game.updateModIdentity === 'function') {
+        this.game.updateModIdentity({ status: 'title' })
+      }
+      this._activeEpoch = null
+      this._lastObs = null
+      this._reconcileReminders(null, null, null)
+      void this.flushPendingEvents()
+      return { ok: true, accepted: true, mode: 'direct_title', event: this.lastGamePushEvent }
+    }
+
+    const saveFolder = typeof payload?.save_folder === 'string' && payload.save_folder.trim()
+      ? payload.save_folder.trim()
+      : null
+    const hasInlineClock = Number.isInteger(payload?.year) && typeof payload?.season === 'string'
+      && Number.isInteger(payload?.day) && Number.isInteger(payload?.time_hhmm)
+
+    if (saveFolder && hasInlineClock) {
+      if (typeof this.game.updateModIdentity === 'function') {
+        this.game.updateModIdentity({
+          status: 'loaded',
+          directoryName: saveFolder,
+          bumpEpoch: kind === 'save_loaded',
+        })
+      }
+      const ident = this.game.identity()
+      const profile = this.store.registerSave(saveFolder, { now })
+      const saveId = profile.id
+      const epoch = ident.generation
+      const prevObs = (this._activeSaveId === saveId && this._activeEpoch === epoch) ? this._lastObs : null
+
+      const clock = {
+        year: payload.year,
+        season: payload.season,
+        day: payload.day,
+        time_hhmm: payload.time_hhmm,
+      }
+      const data = {
+        ...(prevObs?.data || {}),
+        game_clock: clock,
+      }
+      if (typeof payload.location === 'string' && payload.location.trim()) data.location = payload.location.trim()
+      if (Number.isInteger(payload.money) && payload.money >= 0) data.balance = payload.money
+      if (Number.isFinite(payload.health) && payload.health >= 0) data.health = Math.round(payload.health)
+      if (Number.isFinite(payload.max_health) && payload.max_health > 0) data.max_health = Math.round(payload.max_health)
+      if (Number.isFinite(payload.stamina) && payload.stamina >= 0) data.energy = Math.round(payload.stamina)
+      if (Number.isFinite(payload.max_stamina) && payload.max_stamina > 0) data.max_energy = Math.round(payload.max_stamina)
+      if (typeof payload.weather === 'string' && payload.weather.trim()) data.weather = payload.weather.trim()
+      if (typeof payload.menu_type === 'string') {
+        data.shop = {
+          ...(data.shop || { items: [] }),
+          location: data.location || null,
+          is_open: payload.menu_type === 'ShopMenu',
+        }
+      }
+
+      const obs = {
+        identity: ident,
+        observed_at: isoNow(now),
+        data,
+        missing: [],
+      }
+
+      if (this._activeSaveId && this._activeSaveId !== saveId) {
+        this._enqueueEvent({
+          kind: 'save_changed',
+          mode: 'inject',
+          text: `[系统状态切换] 玩家已切换到存档 ${profile.player_name || profile.directory_name}（id=${saveId}），后续请使用新存档上下文。`,
+          saveId,
+          epoch,
+        })
+        this._lastScreenshotHash = null
+      }
+
+      const cursorRes = this.store.updateSaveCursor(saveId, epoch, clock, {
+        balance: data.balance ?? null,
+        location: data.location ?? null,
+        observedAt: obs.observed_at,
+        now,
+      })
+      if (cursorRes.rollbackDetected) {
+        const rollback = this.store.rollbackSaveTimeline(saveId, epoch, clock, { now })
+        const parts = [`[回档边界提示] 检测到玩家重新加载存档并回到 ${formatClock(clock)}，此前实时状态已作废，后续涉及实时状态必须重新调用 stardew_observe_game。`]
+        if (rollback.rolled_back_reminders.length) {
+          parts.push(`以下游戏内提醒已自动恢复待触发：${rollback.rolled_back_reminders.map(r => r.title).join('、')}。`)
+        }
+        if (rollback.recheck_goals.length) {
+          parts.push(`以下目标在回档前刚标为完成，请适时向玩家确认是否恢复（确认后调 stardew_save_goal(op='confirm_rollback')）：${rollback.recheck_goals.map(g => `${g.title}(id=${g.plan_id})`).join('、')}。`)
+        }
+        if (rollback.date_check_reminders.length) {
+          parts.push(`以下跨天新建的提醒请顺便核对触发日期：${rollback.date_check_reminders.map(r => r.title).join('、')}。`)
+        }
+        this._enqueueEvent({
+          kind: 'rollback',
+          mode: (rollback.recheck_goals.length || rollback.date_check_reminders.length) ? 'followup' : 'inject',
+          text: parts.join(' '),
+          saveId,
+          epoch,
+        })
+      }
+
+      this._activeSaveId = saveId
+      this._activeEpoch = epoch
+      this._lastObs = obs
+      this._lastQuickObsAt = now.getTime()
+      this._lastClockBySave.set(saveId, { epoch, clock })
+
+      this._reconcileReminders(saveId, epoch, obs)
+      void this._evaluateProactive(saveId, epoch, prevObs, obs, { pushEventKind: kind })
+        .then(() => this.flushPendingEvents())
+        .catch(() => undefined)
+
+      // Only pull full TCP state if ShopMenu just opened (to read stock & real prices)
+      if (kind === 'menu_changed' && payload.menu_type === 'ShopMenu' && !this._pushPollTimer) {
+        this._pushPollTimer = setTimeout(() => {
+          this._pushPollTimer = null
+          void this.pollOnce().catch(() => undefined)
+        }, 250)
+      }
+      // Auto-sync 8766 Mod config once the game comes online and starts pushing
+      if (!this._modConfigSynced) {
+        void this.syncModConfig({ silent: true }).catch(() => undefined)
+      }
+      return { ok: true, accepted: true, mode: 'direct_snapshot', event: this.lastGamePushEvent }
+    }
+
+    // Legacy minimal push fallback: debounce into pollOnce()
     if (!this._pushPollTimer) {
       this._pushPollTimer = setTimeout(() => {
         this._pushPollTimer = null
         void this.pollOnce().catch(() => undefined)
       }, 250)
     }
-    return { ok: true, accepted: true, event: this.lastGamePushEvent }
+    return { ok: true, accepted: true, mode: 'poll_fallback', event: this.lastGamePushEvent }
   }
 
   // ---- Background observer loop: reminders, SL rollback, screenshots, proactive ----
@@ -768,7 +988,7 @@ export class StardewRuntime {
     return triggers
   }
 
-  async _evaluateProactive(saveId, epoch, prevObs, curObs) {
+  async _evaluateProactive(saveId, epoch, prevObs, curObs, { pushEventKind = null } = {}) {
     const cfg = this.configManager.get()
     if (!cfg.proactive.enabled || this.isQuiet() || this.dshBusy || !this.judgeEvaluator) return
     const nowMs = this.now().getTime()
@@ -778,6 +998,12 @@ export class StardewRuntime {
     const clock = curObs.data.game_clock
     if (!clock) return
     const triggers = this._detectProactiveTriggers(prevObs, curObs)
+    if (pushEventKind === 'low_health' && Number.isFinite(curObs.data.health) && Number.isFinite(curObs.data.max_health)) {
+      triggers.unshift({
+        kind: 'low_health',
+        desc: `玩家当前血量偏低（${curObs.data.health}/${curObs.data.max_health}），位于 ${curObs.data.location || '未知地点'}`,
+      })
+    }
     const goals = this.store.searchPlans(saveId, { kind: 'goal', states: ['active'], limit: 8 }).items
     const balance = curObs.data.balance
     const prevBalance = prevObs?.data?.balance
@@ -1003,6 +1229,8 @@ export class StardewRuntime {
       active_session_id: this.activeSessionId,
       last_observed_model: this.lastObservedModel,
       last_game_push_event: this.lastGamePushEvent,
+      mod_capabilities: this.game.modCapabilities || null,
+      last_mod_sync: this.lastModSync,
       voice: this.voiceController ? this.voiceController.status() : null,
       memory_extracted_count: this.memoryExtractor ? this.memoryExtractor.extractedCount : 0,
       data_dir: this.configManager.dataDir,

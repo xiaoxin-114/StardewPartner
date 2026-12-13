@@ -184,16 +184,46 @@ const PANEL_HTML = `<!doctype html>
         <label>SMAPI 日志路径（留空自动探测）
           <input type="text" id="smapiLogPath" placeholder="留空自动探测" />
         </label>
-        <label>后台轮询周期（秒；填 0 = 仅按需查游戏，彻底消除 StarDojo 定时截帧卡顿）
+        <label>后台轮询周期（秒；Mod v1.2+ 开启事件推送后可填 0 彻底免轮询）
           <input type="number" min="0" max="3600" id="pollSeconds" />
         </label>
+        <hr />
+        <div class="sub">StarDojo Mod v1.2+ 热控制（保存时自动通过 TCP 同步到游戏，免重启游戏）</div>
+        <label class="check"><input type="checkbox" id="modPushEnabled" /> 启用 Mod 事件主动推送（切图/开店/换天/低血量/时间步长）</label>
+        <div class="row">
+          <label style="flex:1;margin-top:4px">时间推送步长（游戏分钟）
+            <select id="modTimePushStep">
+              <option value="0">0（仅深夜≥23:30与换天）</option>
+              <option value="10">10（约每7秒 · 最密）</option>
+              <option value="20">20（约每14秒）</option>
+              <option value="30">30（约每21秒 · 推荐）</option>
+              <option value="60">60（约每42秒 · 省事）</option>
+            </select>
+          </label>
+          <label style="flex:0.8;margin-top:4px">兜底截屏采样率 (0=按需)
+            <input type="number" min="0" max="100" id="modSampleRate" />
+          </label>
+          <label style="flex:0.8;margin-top:4px">低血量提醒阈值 (0关)
+            <input type="number" step="0.05" min="0" max="0.9" id="modLowHealthRatio" />
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" class="sec mini" id="syncModBtn">立即同步配置到 Mod</button>
+          <span id="modSyncMsg" class="sub"></span>
+        </div>
+        <hr />
         <label class="check"><input type="checkbox" id="proEnabled" /> 开启后台主动陪玩插话（复用 DSH 模型）</label>
         <label class="check"><input type="checkbox" id="proQuiet" /> 临时静音主动插话（到期提醒仍会送达）</label>
         <label class="check"><input type="checkbox" id="saveShots" /> 后台保存降采样 PNG 截图</label>
         <label class="check"><input type="checkbox" id="visionEnabled" /> 开放视觉看图工具（可配下方视觉副模型，主会话保持极速纯文本模型）</label>
-        <label>视觉副模型覆盖（provider/model，留空则由主模型直接看图）
-          <input type="text" id="visionModel" placeholder="例如 zai/glm-4.6v-flash 或 openai/gpt-4o-mini" />
-        </label>
+        <div class="row">
+          <label style="flex:1.4;margin-top:4px">视觉副模型覆盖（provider/model，留空主模型直看）
+            <input type="text" id="visionModel" placeholder="例如 zai/glm-4.6v 或 openai/gpt-4o-mini" />
+          </label>
+          <label style="flex:0.7;margin-top:4px">视觉 maxTokens（留空不限）
+            <input type="number" step="64" min="64" max="16384" id="visionMaxTokens" placeholder="1024" />
+          </label>
+        </div>
         <label class="check"><input type="checkbox" id="memoryAutoExtract" /> 异步旁路记忆提炼（空闲时自动沉淀偏好）</label>
         <label>主动插话冷却（秒）
           <input type="number" min="10" max="3600" id="proCooldown" />
@@ -381,12 +411,21 @@ async function loadStatus(forceForm = false) {
     badge.className = 'badge err'; badge.textContent = '未连接游戏 (' + d.game_status + ')';
   }
   const prof = d.brief?.save_profile;
+  const modCaps = d.mod_capabilities;
+  const lastPush = d.last_game_push_event;
+  const modText = modCaps
+    ? '<code>v' + esc(modCaps.mod_version) + '</code> (' + esc((modCaps.capabilities || []).join(', ')) + ')'
+    : (d.game_reachable ? '<code>经典 StarDojo</code> (或未探测)' : '-');
+  const pushText = lastPush
+    ? '<code>' + esc(lastPush.event) + '</code>' + (lastPush.location ? ' @ ' + esc(lastPush.location) : '') + ' (' + esc((lastPush.received_at || '').slice(11, 19)) + ')'
+    : '暂无';
   const rows = [
     ['当前存档', prof ? esc(prof.player_name || prof.display_name) + ' (<code>' + esc(prof.directory_name) + '</code>)' : '未加载'],
     ['游戏记录', prof ? esc(prof.last_game_clock_text || '未知') + ' · 金币 ' + (prof.last_balance ?? '未知') + 'G' : '-'],
+    ['Mod 协议', modText + ' · 最近推送: ' + pushText],
     ['DSH 会话', d.active_session_id ? '<code>' + esc(d.active_session_id) + '</code> (' + (d.dsh_busy ? '忙碌' : '空闲') + ')' : '等待切换到星露谷模式'],
     ['对话与风格', 'style = <code>' + esc(d.config.chat.personaStyle || 'casual') + '</code> · temperature = <code>' + (d.config.chat.temperature ?? '默认') + '</code>' + (d.config.chat.maxTokens ? ', maxTokens = <code>' + d.config.chat.maxTokens + '</code>' : '')],
-    ['视觉与记忆', '视觉工具: <code>' + (d.config.vision?.enabled ? (d.config.vision?.model ? '副模型 ' + esc(d.config.vision.model) : '主模型直看') : '关') + '</code> · 记忆提炼: <code>' + (d.config.memory?.autoExtract ? '开' : '关') + '</code> (已提炼 ' + (d.memory_extracted_count || 0) + ')'],
+    ['视觉与记忆', '视觉工具: <code>' + (d.config.vision?.enabled ? (d.config.vision?.model ? '副模型 ' + esc(d.config.vision.model) + (d.config.vision.maxTokens ? ' (max ' + d.config.vision.maxTokens + ')' : '') : '主模型直看') : '关') + '</code> · 记忆提炼: <code>' + (d.config.memory?.autoExtract ? '开' : '关') + '</code> (已提炼 ' + (d.memory_extracted_count || 0) + ')'],
     ['配置文件', '<code>' + esc(d.config_path) + '</code>'],
   ];
   $('statusKv').innerHTML = rows.map(([k, v]) => '<div class="k">' + k + '</div><div>' + v + '</div>').join('');
@@ -438,11 +477,16 @@ async function loadStatus(forceForm = false) {
     $('gamePort').value = c.game.port;
     $('smapiLogPath').value = c.game.smapiLogPath || '';
     $('pollSeconds').value = c.game.pollSeconds;
+    $('modPushEnabled').checked = c.game.mod?.pushEnabled !== false;
+    $('modTimePushStep').value = String(c.game.mod?.timePushStepMinutes ?? 30);
+    $('modSampleRate').value = c.game.mod?.sampleRate ?? 0;
+    $('modLowHealthRatio').value = c.game.mod?.lowHealthRatio ?? 0.35;
     $('proEnabled').checked = !!c.proactive.enabled;
     $('proQuiet').checked = !!c.proactive.quiet;
     $('saveShots').checked = !!c.game.saveScreenshots;
     $('visionEnabled').checked = !!c.vision?.enabled;
     $('visionModel').value = c.vision?.model || '';
+    $('visionMaxTokens').value = c.vision?.maxTokens ?? '';
     $('memoryAutoExtract').checked = !!c.memory?.autoExtract;
     $('proCooldown').value = c.proactive.cooldownSeconds;
     $('judgeModel').value = c.proactive.judgeModel || '';
@@ -507,6 +551,15 @@ $('ttsProvider').onchange = syncProviderVisibility;
 $('asrProvider').onchange = syncProviderVisibility;
 
 $('refreshBtn').onclick = () => loadStatus(true);
+$('syncModBtn').onclick = async () => {
+  $('modSyncMsg').textContent = '正在同步到 Mod...';
+  const r = await (await fetch('/api/mod/sync-config', { method: 'POST' })).json();
+  $('modSyncMsg').style.color = r.ok ? 'var(--accent)' : 'var(--warn)';
+  $('modSyncMsg').textContent = r.ok
+    ? '同步成功 (Mod v' + (r.mod_version || '1.2+') + ' · step=' + (r.config?.time_push_step_minutes ?? '-') + 'm, sample=' + (r.config?.sample_rate ?? 0) + ')'
+    : ('同步未成功：' + (r.message || '游戏未运行或处于暂停状态'));
+  loadStatus(false);
+};
 $('presetEdge').onclick = () => {
   $('ttsProvider').value = 'edge';
   $('ttsEdgeVoice').value = 'zh-CN-XiaoxiaoNeural';
@@ -656,6 +709,12 @@ $('saveBtn').onclick = async () => {
       smapiLogPath: $('smapiLogPath').value,
       pollSeconds: Number($('pollSeconds').value),
       saveScreenshots: $('saveShots').checked,
+      mod: {
+        pushEnabled: $('modPushEnabled').checked,
+        timePushStepMinutes: Number($('modTimePushStep').value),
+        sampleRate: Number($('modSampleRate').value),
+        lowHealthRatio: Number($('modLowHealthRatio').value),
+      },
     },
     proactive: {
       enabled: $('proEnabled').checked,
@@ -666,6 +725,7 @@ $('saveBtn').onclick = async () => {
     vision: {
       enabled: $('visionEnabled').checked,
       model: $('visionModel').value,
+      maxTokens: $('visionMaxTokens').value === '' ? null : Number($('visionMaxTokens').value),
     },
     memory: {
       autoExtract: $('memoryAutoExtract').checked,
@@ -778,6 +838,11 @@ export function startStatusPanel(runtime, { host = '127.0.0.1', port = 8766 } = 
       if (req.method === 'POST' && url.pathname === '/api/game-event') {
         const body = await readJsonBody(req)
         jsonResponse(res, 200, runtime.handleGameEventPush(body))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/api/mod/sync-config') {
+        const out = await runtime.syncModConfig({ silent: false })
+        jsonResponse(res, out?.ok ? 200 : 200, out)
         return
       }
       if (req.method === 'POST' && url.pathname === '/api/voice/test-tts') {

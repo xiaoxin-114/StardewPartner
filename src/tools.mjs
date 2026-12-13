@@ -90,7 +90,7 @@ export function createStardewTools(runtimeOrGetter) {
 
     makeTool({
       name: 'stardew_observe_game',
-      description: '实时查询当前运行中的星露谷存档状态（金币、位置、游戏日期时间、背包、商店菜单、当前地图作物、农场建筑）。若游戏未开或处于标题页，返回原因与最近缓存档案。',
+      description: '实时查询当前运行中的星露谷存档状态（金币、体力、生命、位置、日期时间、背包、商店菜单与真购买价、当前地图作物、农场建筑、NPC好感度与今日送礼）。若游戏未开或处于标题页，返回原因与最近缓存档案。',
       parameters: {
         properties: {
           fields: {
@@ -99,7 +99,7 @@ export function createStardewTools(runtimeOrGetter) {
               type: 'string',
               enum: [...OBSERVATION_FIELDS],
             },
-            description: '按需读取的实时字段：balance(金币)、game_clock(日期时间)、location(位置)、inventory(背包)、shop(商店)、crops(当前地图作物)、farm(农场建筑)。',
+            description: '按需读取的实时字段：balance(金币)、energy(体力)、health(生命)、game_clock(日期时间)、location(位置)、inventory(背包)、shop(商店库存与购买价)、crops(当前地图作物)、farm(农场建筑)、npcs(NPC好感度/心数/位置/今日是否对话与送礼)。',
           },
         },
         required: ['fields'],
@@ -485,15 +485,17 @@ export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment 
             target: args.target || 'current',
             saveProfileId: args.save_profile_id || null,
           })
-          const { pngBuffer, name, ...meta } = shot
-          const visionModel = rt?.configManager?.get?.()?.vision?.model || ''
+          const { pngBuffer, name, mediaType = 'image/png', ...meta } = shot
+          const visionCfg = rt?.configManager?.get?.()?.vision || {}
+          const visionModel = visionCfg.model || ''
+          const visionMaxTokens = visionCfg.maxTokens !== undefined ? visionCfg.maxTokens : 1024
           const analyzer = analyzeScreenshot || rt?.visionAnalyzer || null
 
           let attachment = null
           if (typeof saveImageAttachment === 'function' && pngBuffer) {
             attachment = await saveImageAttachment({
               data: new Uint8Array(pngBuffer),
-              mediaType: 'image/png',
+              mediaType,
               name,
             })
           }
@@ -506,6 +508,7 @@ export function createStardewVisionTools(runtimeOrGetter, { saveImageAttachment 
               question: args.question || '请简洁描述当前《星露谷物语》游戏画面中的关键信息、建筑布局、角色位置和显眼物品。',
               meta,
               modelSpec: visionModel,
+              maxTokens: visionMaxTokens,
             })
             return JSON.stringify({
               ...meta,

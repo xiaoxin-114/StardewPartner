@@ -87,6 +87,17 @@ export const DEFAULT_CONFIG = Object.freeze({
     pollSeconds: 60,
     saveScreenshots: false,
     maxScreenshots: 30,
+    /** Mod v1.2.0 runtime hot-config synced via TCP `set_config%<base64_json>`. */
+    mod: {
+      /** Fallback background screenshot sample rate (0~100, default 0 = pure on-demand). */
+      sampleRate: 0,
+      /** Enable Mod -> 8766 HTTP event push. */
+      pushEnabled: true,
+      /** In-game minutes step for time_changed push (0 | 10 | 20 | 30 | 60, default 30). */
+      timePushStepMinutes: 30,
+      /** Low health alert threshold (0~0.9, default 0.35; 0 = off). */
+      lowHealthRatio: 0.35,
+    },
   },
   proactive: {
     enabled: true,
@@ -101,6 +112,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     enabled: false,
     /** Optional decoupled VLM sidecar ("provider/model"). When set, main session stays on a fast text LLM while screenshots are analyzed internally and returned as text. */
     model: '',
+    /** Max output tokens for decoupled vision sidecar calls (null = provider default, default 1024 for thinking VLMs). */
+    maxTokens: 1024,
+    /** Max screenshot width requested from Mod v1.2.0 capture_screenshot%<maxWidth>. */
+    screenshotMaxWidth: 1280,
   },
   memory: {
     /** Asynchronously extract implicit preferences after idle turns without slowing down replies. */
@@ -288,6 +303,16 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     extraPersona: readStr(chatIn.extraPersona, base.chat.extraPersona, 4000),
   }
 
+  const modIn = isPlainObject(gameIn.mod) ? gameIn.mod : {}
+  const baseMod = base.game?.mod || DEFAULT_CONFIG.game.mod
+  const rawStep = clampFinite(
+    modIn.timePushStepMinutes !== undefined ? modIn.timePushStepMinutes : baseMod.timePushStepMinutes,
+    0, 60, baseMod.timePushStepMinutes, { integer: true },
+  )
+  const timePushStepMinutes = [0, 10, 20, 30, 60].includes(rawStep)
+    ? rawStep
+    : (rawStep < 5 ? 0 : rawStep < 15 ? 10 : rawStep < 25 ? 20 : rawStep < 45 ? 30 : 60)
+
   const game = {
     host: validateLoopback(readStr(gameIn.host, base.game.host, 64)),
     port: clampFinite(
@@ -312,6 +337,18 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
       gameIn.maxScreenshots !== undefined ? gameIn.maxScreenshots : base.game.maxScreenshots,
       1, 200, base.game.maxScreenshots, { integer: true },
     ),
+    mod: {
+      sampleRate: clampFinite(
+        modIn.sampleRate !== undefined ? modIn.sampleRate : baseMod.sampleRate,
+        0, 100, baseMod.sampleRate, { integer: true },
+      ),
+      pushEnabled: readBool(modIn.pushEnabled, baseMod.pushEnabled),
+      timePushStepMinutes,
+      lowHealthRatio: clampFinite(
+        modIn.lowHealthRatio !== undefined ? modIn.lowHealthRatio : baseMod.lowHealthRatio,
+        0, 0.9, baseMod.lowHealthRatio,
+      ),
+    },
   }
 
   const proactive = {
@@ -328,6 +365,14 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   const vision = {
     enabled: readBool(visIn.enabled, base.vision.enabled),
     model: readStr(visIn.model, base.vision.model, 200),
+    maxTokens: clampFinite(
+      visIn.maxTokens !== undefined ? visIn.maxTokens : base.vision.maxTokens,
+      64, 16384, base.vision.maxTokens, { allowNull: true, integer: true },
+    ),
+    screenshotMaxWidth: clampFinite(
+      visIn.screenshotMaxWidth !== undefined ? visIn.screenshotMaxWidth : base.vision.screenshotMaxWidth,
+      480, 2560, base.vision.screenshotMaxWidth, { integer: true },
+    ),
   }
 
   const memory = {
