@@ -108,8 +108,9 @@ export class StardewRuntime {
   /**
    * Build a compact 1-line live game snapshot to prepend to voice utterances
    * so simple queries (gold / clock / location / energy / health) skip the 1st tool round-trip!
+   * Reuses fresh cached state (default 45s) to avoid triggering extra StarDojo GPU frame readbacks.
    */
-  async getQuickVoiceContextSnapshot({ maxAgeMs = 10000, timeoutMs = 450 } = {}) {
+  async getQuickVoiceContextSnapshot({ maxAgeMs = 45000, timeoutMs = 450 } = {}) {
     const { ident, profile } = this._activeIdentity()
     if (ident.status !== 'loaded' || !profile) return ''
 
@@ -331,7 +332,8 @@ export class StardewRuntime {
     }
     let res
     try {
-      res = await this.game.observeWithScreenshot(fields, { background: false })
+      const wantShot = Boolean(this.configManager.get().game.saveScreenshots)
+      res = await this.game.observeWithScreenshot(fields, { background: false, includeScreenshot: wantShot })
     } catch (err) {
       const brief = this.store.companionBrief(profile.id)
       return {
@@ -880,6 +882,15 @@ export class StardewRuntime {
     return delivered
   }
 
+  /** Check wall-clock reminders & flush events without touching StarDojo TCP (zero game stutter when pollSeconds=0). */
+  async pollWallRemindersOnly() {
+    const ident = this.game.identity()
+    const profile = ident.directory_name ? this.store.registerSave(ident.directory_name, { now: this.now() }) : null
+    this._reconcileReminders(profile?.id || null, ident.generation ?? null, null)
+    await this.flushPendingEvents()
+    return { status: 'wall_only', save_id: profile?.id || null }
+  }
+
   async pollOnce() {
     const ident = this.game.identity()
     const profile = ident.directory_name ? this.store.registerSave(ident.directory_name, { now: this.now() }) : null
@@ -895,9 +906,13 @@ export class StardewRuntime {
       return { status: ident.status, save_id: null, rollback: null }
     }
 
+    const wantShot = Boolean(this.configManager.get().game.saveScreenshots)
     let observed
     try {
-      observed = await this.game.observeWithScreenshot(['location', 'game_clock', 'balance', 'shop'], { background: true })
+      observed = await this.game.observeWithScreenshot(
+        ['location', 'game_clock', 'balance', 'energy', 'health', 'shop'],
+        { background: true, includeScreenshot: wantShot },
+      )
     } catch (err) {
       this._reconcileReminders(null, null, null)
       await this.flushPendingEvents()
@@ -953,6 +968,7 @@ export class StardewRuntime {
     this._activeSaveId = saveId
     this._activeEpoch = epoch
     this._lastObs = obs
+    this._lastQuickObsAt = this.now().getTime()
     if (clock) {
       this._lastClockBySave.set(saveId, { epoch, clock })
     }

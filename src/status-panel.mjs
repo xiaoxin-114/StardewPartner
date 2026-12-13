@@ -159,6 +159,14 @@ const PANEL_HTML = `<!doctype html>
         <label>最大回复 Token（maxTokens，留空不限制）
           <input type="number" step="64" min="1" max="131072" id="chatMaxTokens" placeholder="留空表示不限制" />
         </label>
+        <label>推理思考控制（仅影响陪玩模式，若模型支持 off 可直接关闭思考加速）
+          <select id="chatReasoningEffort">
+            <option value="">跟随 DSH 模型默认</option>
+            <option value="off">尽量关闭思考（off · 极速对话推荐）</option>
+            <option value="minimal">极低思考（minimal）</option>
+            <option value="low">低思考（low）</option>
+          </select>
+        </label>
         <label>搭子说话风格（每轮实时生效，内置去 AI 腔活人感底座）
           <select id="personaStyle">
             <option value="casual">随和搭子（默认 · 轻松自然连麦感）</option>
@@ -176,8 +184,8 @@ const PANEL_HTML = `<!doctype html>
         <label>SMAPI 日志路径（留空自动探测）
           <input type="text" id="smapiLogPath" placeholder="留空自动探测" />
         </label>
-        <label>后台轮询周期（秒）
-          <input type="number" min="5" max="3600" id="pollSeconds" />
+        <label>后台轮询周期（秒；填 0 = 仅按需查游戏，彻底消除 StarDojo 定时截帧卡顿）
+          <input type="number" min="0" max="3600" id="pollSeconds" />
         </label>
         <label class="check"><input type="checkbox" id="proEnabled" /> 开启后台主动陪玩插话（复用 DSH 模型）</label>
         <label class="check"><input type="checkbox" id="proQuiet" /> 临时静音主动插话（到期提醒仍会送达）</label>
@@ -424,6 +432,7 @@ async function loadStatus(forceForm = false) {
     const c = d.config;
     $('chatTemp').value = c.chat.temperature ?? '';
     $('chatMaxTokens').value = c.chat.maxTokens ?? '';
+    $('chatReasoningEffort').value = c.chat.reasoningEffort || '';
     $('personaStyle').value = c.chat.personaStyle || 'casual';
     $('extraPersona').value = c.chat.extraPersona || '';
     $('gamePort').value = c.game.port;
@@ -638,6 +647,7 @@ $('saveBtn').onclick = async () => {
     chat: {
       temperature: $('chatTemp').value === '' ? null : Number($('chatTemp').value),
       maxTokens: $('chatMaxTokens').value === '' ? null : Number($('chatMaxTokens').value),
+      reasoningEffort: $('chatReasoningEffort').value,
       personaStyle: $('personaStyle').value,
       extraPersona: $('extraPersona').value,
     },

@@ -6,9 +6,10 @@ import test from 'node:test'
 
 import { StardewRuntime } from '../src/companion-loop.mjs'
 import { buildPersonaAddon, ConfigManager, normalizeConfig } from '../src/config.mjs'
-import { projectObservation } from '../src/game-source.mjs'
+import { OBSERVATION_FIELDS, projectObservation } from '../src/game-source.mjs'
 import { Store } from '../src/store.mjs'
 import { createStardewVisionTools } from '../src/tools.mjs'
+import { getAsrProvider } from '../src/voice/asr-providers.mjs'
 import { DashScopeDuplexSession, supportsDashScopeDuplexStream } from '../src/voice/dashscope-stream.mjs'
 import {
   EmotionPrefixParser,
@@ -445,4 +446,51 @@ test('stardew_get_screenshot uses decoupled vision.model sidecar returning pure 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('runtime-registry shares singleton across distinct ESM module instances (DSH Desktop preset isolation fix)', async () => {
+  const modA = await import(`../src/runtime-registry.mjs?inst=host-${Date.now()}`)
+  const modB = await import(`../src/runtime-registry.mjs?inst=preset-${Date.now()}`)
+  assert.notEqual(modA, modB)
+  const sentinel = { id: 'rt-singleton-test' }
+  modA.setActiveRuntime(sentinel)
+  try {
+    assert.equal(modB.getActiveRuntime(), sentinel)
+  } finally {
+    modB.clearActiveRuntime(sentinel)
+  }
+  assert.equal(modA.getActiveRuntime(), null)
+})
+
+test('v0.6.1 OBSERVATION_FIELDS includes energy/health, pollSeconds allows 0, reasoningEffort normalizes, and DashScope ASR sends Stardew hotwords', async () => {
+  assert.equal(OBSERVATION_FIELDS.has('energy'), true)
+  assert.equal(OBSERVATION_FIELDS.has('health'), true)
+
+  const cfg = normalizeConfig({
+    chat: { reasoningEffort: 'off' },
+    game: { pollSeconds: 0, saveScreenshots: false },
+  })
+  assert.equal(cfg.chat.reasoningEffort, 'off')
+  assert.equal(cfg.game.pollSeconds, 0)
+  assert.equal(cfg.game.saveScreenshots, false)
+
+  let capturedBody = null
+  const adapter = getAsrProvider('dashscope')
+  const text = await adapter.transcribe({
+    wavBuffer: Buffer.from('RIFF0000WAVE'),
+    asrConfig: { apiKey: 'sk-x', model: 'qwen3-asr-flash', language: 'zh' },
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body)
+      return {
+        ok: true,
+        async text() {
+          return JSON.stringify({ choices: [{ message: { content: '零颗心亲密度' } }] })
+        },
+      }
+    },
+  })
+  assert.equal(text, '零颗心亲密度')
+  assert.equal(capturedBody.messages[0].role, 'system')
+  assert.match(capturedBody.messages[0].content, /阿比盖尔/)
+  assert.equal(capturedBody.asr_options.language, 'zh')
 })

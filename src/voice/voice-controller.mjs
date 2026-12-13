@@ -80,6 +80,7 @@ export class VoiceController {
     this._vadChunks = []
     this._vadBytes = 0
     this._vadLastVoiceMs = 0
+    this._vadLastVoiceChunkIdx = 0
     this._preRollChunks = []
 
     this._followUpUntilMs = 0
@@ -305,6 +306,7 @@ export class VoiceController {
     this._vadChunks = []
     this._vadBytes = 0
     this._vadLastVoiceMs = 0
+    this._vadLastVoiceChunkIdx = 0
   }
 
   /** Handle global keyboard/gamepad Push-to-Talk press/release. */
@@ -383,6 +385,7 @@ export class VoiceController {
         this._vadChunks = [...this._preRollChunks]
         this._vadBytes = this._vadChunks.reduce((acc, b) => acc + b.length, 0)
         this._vadLastVoiceMs = nowMs
+        this._vadLastVoiceChunkIdx = this._vadChunks.length
         this.state = 'listening_vad'
         this._log('vad_start', `rms=${rms.toFixed(4)} floor=${this.noiseFloor.toFixed(4)} thr=${startThreshold.toFixed(4)}`)
       }
@@ -393,16 +396,21 @@ export class VoiceController {
     this._vadBytes += pcmChunk.length
     if (rms >= keepThreshold) {
       this._vadLastVoiceMs = nowMs
+      this._vadLastVoiceChunkIdx = this._vadChunks.length
     }
 
     const silentLongEnough = nowMs - this._vadLastVoiceMs >= cfg.wakeWord.silenceMs
     const hitCap = this._vadBytes >= MAX_VAD_BYTES
     if (silentLongEnough || hitCap) {
-      const pcm = Buffer.concat(this._vadChunks)
+      // Trim trailing silence chunks (keep ~200ms tail padding) to cut ASR upload & processing time
+      const trimmedChunks = silentLongEnough && this._vadLastVoiceChunkIdx > 0
+        ? this._vadChunks.slice(0, Math.min(this._vadChunks.length, this._vadLastVoiceChunkIdx + 2))
+        : this._vadChunks
+      const pcm = Buffer.concat(trimmedChunks)
       this._resetVad()
       if (pcm.length >= MIN_UTTERANCE_BYTES) {
         const reason = hitCap ? '达到8秒上限' : '停顿判尾'
-        this._log('vad_end', `${reason}，时长=${(pcm.length / 32000).toFixed(2)}s，开始 ASR 识别`)
+        this._log('vad_end', `${reason}，有效音频=${(pcm.length / 32000).toFixed(2)}s，开始 ASR 识别`)
         void this.processUtterancePcm(pcm, {
           source: inFollowUp ? 'followup' : 'wake_word',
           requireWakeWord: !inFollowUp,
@@ -416,11 +424,13 @@ export class VoiceController {
   async processUtterancePcm(pcmBuffer, { source = 'wake_word', requireWakeWord = true } = {}) {
     const cfg = this.configManager.get().voice
     this.state = 'transcribing'
+    const t0 = this.now()
     let transcript = ''
     try {
       transcript = await this.asr.transcribePcm16(pcmBuffer, cfg.asr)
       this.lastError = null
-      this._log('asr_ok', `[${source}] 「${transcript || '(空)'}」`)
+      const elapsedMs = Math.max(0, this.now() - t0)
+      this._log('asr_ok', `[${source} · ${elapsedMs}ms] 「${transcript || '(空)'}」`)
     } catch (err) {
       this.lastError = err?.message || '语音识别失败'
       this._log('asr_err', `[${source}] ${this.lastError}`)

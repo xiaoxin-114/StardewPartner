@@ -71,6 +71,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     temperature: 0.7,
     /** Optional max output tokens cap; null keeps provider default. */
     maxTokens: null,
+    /** Optional reasoningEffort override for stardew-partner turns: '' (follow DSH) | 'off' | 'minimal' | 'low'. */
+    reasoningEffort: '',
     /** Companion speaking style preset: casual | warm | banter | concise. */
     personaStyle: 'casual',
     /** Extra custom persona instructions appended to the base companion persona. */
@@ -82,8 +84,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     smapiLogPath: '',
     timeoutMs: 5000,
     probeTimeoutMs: 500,
-    pollSeconds: 30,
-    saveScreenshots: true,
+    pollSeconds: 60,
+    saveScreenshots: false,
     maxScreenshots: 30,
   },
   proactive: {
@@ -269,6 +271,9 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     ? personaStyleRaw
     : 'casual'
 
+  const reasoningRaw = readStr(chatIn.reasoningEffort, base.chat.reasoningEffort, 16).toLowerCase()
+  const reasoningEffort = ['', 'off', 'minimal', 'low'].includes(reasoningRaw) ? reasoningRaw : ''
+
   const chat = {
     temperature: clampFinite(
       chatIn.temperature !== undefined ? chatIn.temperature : base.chat.temperature,
@@ -278,6 +283,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
       chatIn.maxTokens !== undefined ? chatIn.maxTokens : base.chat.maxTokens,
       1, 131072, base.chat.maxTokens, { allowNull: true, integer: true },
     ),
+    reasoningEffort,
     personaStyle,
     extraPersona: readStr(chatIn.extraPersona, base.chat.extraPersona, 4000),
   }
@@ -299,7 +305,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     ),
     pollSeconds: clampFinite(
       gameIn.pollSeconds !== undefined ? gameIn.pollSeconds : base.game.pollSeconds,
-      5, 3600, base.game.pollSeconds, { integer: true },
+      0, 3600, base.game.pollSeconds, { integer: true },
     ),
     saveScreenshots: readBool(gameIn.saveScreenshots, base.game.saveScreenshots),
     maxScreenshots: clampFinite(

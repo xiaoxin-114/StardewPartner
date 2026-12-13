@@ -327,7 +327,7 @@ export function apply(ctx, pluginConfig = {}) {
     injectInitialBrief(agent)
   }
 
-  // Apply configured `temperature` (and optional `maxTokens`) ONLY to `stardew-partner` sessions.
+  // Apply configured `temperature`, `maxTokens`, and optional `reasoningEffort` ONLY to `stardew-partner` sessions.
   ctx.on('agent/request', async ({ agent }, next) => {
     const base = await next()
     if (!base || typeof base !== 'object') return base
@@ -344,6 +344,33 @@ export function apply(ctx, pluginConfig = {}) {
     }
     if (cfg.chat.maxTokens !== null && cfg.chat.maxTokens !== undefined) {
       patched.maxTokens = cfg.chat.maxTokens
+    }
+    if (cfg.chat.reasoningEffort && base.provider && base.model) {
+      const wanted = cfg.chat.reasoningEffort
+      const llmSvc = getOptionalService(ctx, 'llm')
+      let resolvedEffort = wanted
+      try {
+        const info = typeof llmSvc?.getModel === 'function'
+          ? await llmSvc.getModel(base.provider, base.model)
+          : null
+        const efforts = info?.reasoning?.efforts
+        if (Array.isArray(efforts) && efforts.length > 0) {
+          const ids = efforts.map(e => (typeof e === 'string' ? e : e?.id)).filter(Boolean)
+          if (ids.includes(wanted)) {
+            resolvedEffort = wanted
+          } else if (wanted === 'off' && ids.length > 0) {
+            // Fall back to the lowest selectable effort if this model cannot disable thinking completely
+            resolvedEffort = ids[0]
+          } else {
+            resolvedEffort = null
+          }
+        }
+      } catch {
+        // If metadata lookup isn't supported, keep wanted value only when explicitly set
+      }
+      if (resolvedEffort) {
+        patched.reasoningEffort = resolvedEffort
+      }
     }
     return patched
   })
@@ -473,10 +500,15 @@ export function apply(ctx, pluginConfig = {}) {
 
     const scheduleNextPoll = () => {
       if (disposed) return
-      const delayMs = Math.max(5000, configManager.get().game.pollSeconds * 1000)
+      const pollSec = configManager.get().game.pollSeconds
+      const delayMs = pollSec === 0 ? 15000 : Math.max(5000, pollSec * 1000)
       pollTimer = setTimeout(async () => {
         try {
-          await runtime.pollOnce()
+          if (configManager.get().game.pollSeconds === 0) {
+            await runtime.pollWallRemindersOnly()
+          } else {
+            await runtime.pollOnce()
+          }
         } catch {
           // transient game/poll errors retry on next tick
         } finally {
@@ -496,7 +528,11 @@ export function apply(ctx, pluginConfig = {}) {
           meta: { agentPreset: STARDEW_PRESET_ID },
         }).catch(() => undefined)
       }
-      void runtime.pollOnce().catch(() => undefined)
+      if (configManager.get().game.pollSeconds === 0) {
+        void runtime.pollWallRemindersOnly().catch(() => undefined)
+      } else {
+        void runtime.pollOnce().catch(() => undefined)
+      }
       scheduleNextPoll()
     }, 1500)
 

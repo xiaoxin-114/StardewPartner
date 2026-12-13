@@ -14,7 +14,7 @@ export const OBSERVE_REQUEST = Buffer.from('observe_v2%3', 'ascii')
 export const FRAME_END = Buffer.from('<EOF>', 'ascii')
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const OBSERVATION_FIELDS = new Set([
-  'balance', 'inventory', 'game_clock', 'location', 'shop', 'crops', 'farm',
+  'balance', 'energy', 'health', 'inventory', 'game_clock', 'location', 'shop', 'crops', 'farm',
 ])
 
 const LOG_LOADED_RE = /Context: loaded save ['"](?<directory>.+?)['"](?:[.,; ]|$)/
@@ -541,12 +541,12 @@ export class GameSource {
     return observation
   }
 
-  async observeWithScreenshot(fields, { background = false, downsample = 2 } = {}) {
+  async observeWithScreenshot(fields, { background = false, downsample = 2, includeScreenshot = true } = {}) {
     const { observation, frame } = await this._observeRaw(fields, { background })
     const playerName = plainText(frame?.Player?.Name)
     return {
       observation,
-      screenshot: extractScreenshotPng(frame, { downsample }),
+      screenshot: includeScreenshot ? extractScreenshotPng(frame, { downsample }) : null,
       playerName,
     }
   }

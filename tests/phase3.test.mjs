@@ -299,7 +299,8 @@ test('Multi-vendor ASR supports Doubao Flash ASR and DashScope Qwen3-ASR chat/co
       assert.equal(String(url), 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions')
       const body = JSON.parse(init.body)
       assert.equal(body.model, 'qwen3-asr-flash')
-      assert.ok(body.messages[0].content[0].input_audio.data.startsWith('data:audio/wav;base64,'))
+      const userMsg = body.messages.find(m => m.role === 'user')
+      assert.ok(userMsg.content[0].input_audio.data.startsWith('data:audio/wav;base64,'))
       return new Response(JSON.stringify({ choices: [{ message: { content: '百炼识别结果' } }] }), { status: 200 })
     },
   })

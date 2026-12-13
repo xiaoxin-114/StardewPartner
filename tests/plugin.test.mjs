@@ -673,6 +673,7 @@ test('Full v0.2.0 SQLite DB compatibility and omitted scope inference on live us
     assert.equal(r3.goal.title, '测试写入功能')
 
     // 4. Advance clock to 06:50 -> pollOnce queues notice (change_seq + scope_key) & stores screenshot (captured_at)
+    runtime.configManager.update({ game: { saveScreenshots: true } })
     game.clock = { year: 1, season: 'spring', day: 16, time_hhmm: 650 }
     const poll = await runtime.pollOnce()
     assert.equal(poll.status, 'ok')

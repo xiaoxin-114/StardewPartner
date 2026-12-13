@@ -33,6 +33,9 @@ export function resolveTranscriptionsUrl(baseUrl, defaultUrl = '') {
   return `${clean}/audio/transcriptions`
 }
 
+const STARDEW_ASR_HOTWORDS =
+  '星露谷物语游戏语音识别：好感度、亲密度、几颗心、零颗心、满心、阿比盖尔、塞巴斯蒂安、海莉、谢恩、莉亚、潘妮、山姆、亚历克斯、哈维、艾利欧特、玛鲁、艾米丽、克罗布斯、献祭、社区中心、乔家、温室、洒水器、铱洒水器、下矿、骷髅洞穴、钓鱼、金币、体力、水壶、鸡舍、畜棚、防风草、草莓、蓝莓、蔓越莓、上古水果、杨桃、小星。'
+
 async function postMultipartAsr({ endpoint, wavBuffer, asrConfig, zhipuMode = false, fetchImpl = fetch }) {
   const form = new FormData()
   form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'utterance.wav')
@@ -41,6 +44,7 @@ async function postMultipartAsr({ endpoint, wavBuffer, asrConfig, zhipuMode = fa
     form.append('stream', 'false')
   } else {
     if (asrConfig?.language) form.append('language', asrConfig.language)
+    form.append('prompt', STARDEW_ASR_HOTWORDS)
     form.append('response_format', 'json')
   }
   const headers = {}
@@ -118,6 +122,10 @@ registerAsrProvider('dashscope', {
         model: asrConfig?.model || 'qwen3-asr-flash',
         messages: [
           {
+            role: 'system',
+            content: STARDEW_ASR_HOTWORDS,
+          },
+          {
             role: 'user',
             content: [
               {
@@ -130,7 +138,10 @@ registerAsrProvider('dashscope', {
           },
         ],
         stream: false,
-        asr_options: { enable_itn: true },
+        asr_options: {
+          enable_itn: true,
+          ...(asrConfig?.language ? { language: asrConfig.language } : {}),
+        },
       }),
       signal: AbortSignal.timeout(asrConfig?.timeoutMs || 15000),
     })
