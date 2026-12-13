@@ -9,6 +9,7 @@ import { StardewRuntime } from '../src/companion-loop.mjs'
 import { ConfigManager, normalizeConfig } from '../src/config.mjs'
 import { GameSource, projectObservation } from '../src/game-source.mjs'
 import { Store } from '../src/store.mjs'
+import { WikiSource } from '../src/wiki-source.mjs'
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'stardew-mod120-'))
@@ -256,4 +257,17 @@ test('normalizeConfig clamps Mod timePushStepMinutes and preserves vision.maxTok
   // projectObservation backward compat sanity check
   const proj = projectObservation({ Player: { Money: 500, Location: 'Farm' } }, ['balance', 'location'])
   assert.equal(proj.data.balance, 500)
+})
+
+test('WikiSource gives actionable web_search fallback hint on Cloudflare 403', async () => {
+  const wiki = new WikiSource(null, {
+    fetchImpl: async () => new Response('<html>Just a moment...</html>', {
+      status: 403,
+      headers: { server: 'cloudflare', 'cf-mitigated': 'challenge' },
+    }),
+  })
+  await assert.rejects(
+    () => wiki.search('海之宝石', { language: 'zh' }),
+    /Cloudflare.*web_search.*海之宝石/,
+  )
 })

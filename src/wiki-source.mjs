@@ -202,6 +202,17 @@ export class WikiSource {
       throw new SourceError('unavailable', `访问星露谷官方 Wiki 超时或失败：${err?.message || 'network_error'}`, { retryable: true })
     }
     if (!resp.ok) {
+      const cfBlocked = resp.status === 403 && (
+        String(resp.headers?.get?.('cf-mitigated') || '').toLowerCase().includes('challenge')
+        || String(resp.headers?.get?.('server') || '').toLowerCase().includes('cloudflare')
+      )
+      if (cfBlocked || resp.status === 403) {
+        throw new SourceError(
+          'unavailable',
+          `官方 Wiki 返回 HTTP 403（Cloudflare 浏览器验证拦截，直连 API 暂不可用）。请直接改用 web_search 联网搜索「星露谷物语 ${params.srsearch || params.page || ''}」或 site:zh.stardewvalleywiki.com 获取信息。`,
+          { retryable: false },
+        )
+      }
       throw new SourceError('unavailable', `官方 Wiki 返回 HTTP ${resp.status}`, { retryable: resp.status >= 500 })
     }
     const text = await resp.text()
