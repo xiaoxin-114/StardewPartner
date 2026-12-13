@@ -7,6 +7,7 @@ import test from 'node:test'
 import { StardewRuntime } from '../src/companion-loop.mjs'
 import { buildPersonaAddon, ConfigManager, normalizeConfig } from '../src/config.mjs'
 import { extractScreenshotPng, OBSERVATION_FIELDS, projectObservation } from '../src/game-source.mjs'
+import { runHostVisionAnalysis } from '../src/index.mjs'
 import { Store } from '../src/store.mjs'
 import { createStardewVisionTools } from '../src/tools.mjs'
 import { getAsrProvider } from '../src/voice/asr-providers.mjs'
@@ -516,4 +517,36 @@ test('extractScreenshotPng decodes real StarDojo MetaData.ViewportSize for arbit
   })
   assert.ok(blackShot)
   assert.equal(blackShot.allZero, true)
+})
+
+test('runHostVisionAnalysis surfaces DSH llm.stream finish error chunks instead of silent fallback and supports reasoningEffort off', async () => {
+  let capturedOpts = null
+  const fakeCtxErr = {
+    get(name) {
+      if (name !== 'llm') return null
+      return {
+        async getModel() {
+          return { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] } }
+        },
+        async *stream(opts) {
+          capturedOpts = opts
+          yield {
+            type: 'finish',
+            reason: { kind: 'error', failure: { code: 'MODEL_NOT_FOUND', message: 'model glm-4.6-v not found' } },
+          }
+        },
+      }
+    },
+  }
+  await assert.rejects(
+    () => runHostVisionAnalysis(fakeCtxErr, {
+      attachment: { id: 'att-1' },
+      question: '画面里有什么？',
+      meta: { location: 'Mountain', game_clock_text: '第1年春16日 17:30' },
+      modelSpec: 'zai/glm-4.6-v',
+    }),
+    /MODEL_NOT_FOUND.*glm-4\.6-v/,
+  )
+  assert.equal(capturedOpts.reasoningEffort, 'off')
+  assert.equal(capturedOpts.maxTokens, 1024)
 })

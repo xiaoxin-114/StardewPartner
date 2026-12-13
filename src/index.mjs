@@ -65,6 +65,31 @@ function parseProviderModel(spec) {
   return { provider: spec.slice(0, idx).trim(), model: spec.slice(idx + 1).trim() }
 }
 
+async function resolveSupportedReasoningEffort(llm, provider, model, wanted = 'off') {
+  if (!wanted || !llm || typeof llm.getModel !== 'function') return null
+  try {
+    const info = await llm.getModel(provider, model)
+    const efforts = info?.reasoning?.efforts
+    if (!Array.isArray(efforts) || efforts.length === 0) return null
+    const ids = efforts.map(e => (typeof e === 'string' ? e : e?.id)).filter(Boolean)
+    if (ids.includes(wanted)) return wanted
+    if (wanted === 'off' && ids.length > 0) return ids[0]
+    return null
+  } catch {
+    return null
+  }
+}
+
+function formatFinishFailure(reason) {
+  if (!reason || typeof reason !== 'object') return null
+  if (reason.kind === 'error' || reason.kind === 'aborted') {
+    const code = reason.failure?.code || reason.kind
+    const msg = reason.failure?.message || reason.message || '模型返回异常终止'
+    return `${code}: ${msg}`
+  }
+  return null
+}
+
 async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverride = '', { maxTokens = 160 } = {}) {
   const llm = getOptionalService(ctx, 'llm')
   if (!llm || typeof llm.stream !== 'function') return ''
@@ -73,11 +98,13 @@ async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverrid
 
   let text = ''
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 10000)
+  const timer = setTimeout(() => controller.abort(), 12000)
   try {
+    const effort = await resolveSupportedReasoningEffort(llm, route.provider, route.model, 'off')
     const stream = llm.stream({
       provider: route.provider,
       model: route.model,
+      ...(effort ? { reasoningEffort: effort } : {}),
       system: systemPrompt,
       messages: [
         {
@@ -104,7 +131,7 @@ async function runHostLlmText(ctx, runtime, systemPrompt, userText, modelOverrid
   return text.trim()
 }
 
-async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpec }) {
+export async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpec }) {
   const llm = getOptionalService(ctx, 'llm')
   if (!llm || typeof llm.stream !== 'function') {
     throw new Error('当前 DSH 宿主未提供 llm 服务，无法调用视觉副模型。')
@@ -118,18 +145,22 @@ async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpe
   }
 
   let text = ''
+  let reasoningText = ''
+  let finishReason = null
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 25000)
+  const timer = setTimeout(() => controller.abort(), 35000)
   try {
     const contextHint = [
       meta?.location ? `当前地图：${meta.location}` : '',
-      meta?.game_clock ? `游戏时间：${meta.game_clock}` : '',
+      (meta?.game_clock_text || meta?.game_clock) ? `游戏时间：${meta.game_clock_text || meta.game_clock}` : '',
     ].filter(Boolean).join('，')
     const userPrompt = `${contextHint ? `[${contextHint}]\n` : ''}${question}`
+    const effort = await resolveSupportedReasoningEffort(llm, route.provider, route.model, 'off')
     const stream = llm.stream({
       provider: route.provider,
       model: route.model,
-      system: '你是《星露谷物语》游戏画面观察助手。请仔细查看截图，用简洁、客观、口语化的中文直接回答玩家的问题（聚焦布局、建筑、作物、角色附近物体、界面弹窗或数值），控制在 120 字以内，不要编造看不清的细节。',
+      ...(effort ? { reasoningEffort: effort } : {}),
+      system: '你是《星露谷物语》游戏画面观察助手。请仔细查看截图，用简洁、客观、口语化的中文直接回答玩家的问题（聚焦布局、建筑、作物、角色附近物体、界面弹窗或数值），控制在 150 字以内，不要编造看不清的细节。',
       messages: [
         {
           role: 'user',
@@ -140,7 +171,7 @@ async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpe
         },
       ],
       temperature: 0.2,
-      maxTokens: 320,
+      maxTokens: 1024,
       signal: controller.signal,
     })
     for await (const chunk of stream) {
@@ -150,12 +181,28 @@ async function runHostVisionAnalysis(ctx, { attachment, question, meta, modelSpe
         text += chunk.delta
       } else if (chunk?.type === 'text' && typeof chunk.text === 'string') {
         text += chunk.text
+      } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+        reasoningText += chunk.text
+      } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && !text) {
+        text += chunk.block.text
+      } else if (chunk?.type === 'finish') {
+        finishReason = chunk.reason || null
       }
     }
   } finally {
     clearTimeout(timer)
   }
-  return text.trim() || '截图已查看，但视觉模型未返回有效描述。'
+
+  const failure = formatFinishFailure(finishReason)
+  if (failure) {
+    throw new Error(`视觉副模型 ${modelSpec} 调用失败（${failure}）。请检查 8766 面板中的视觉副模型 ID 是否与 DSH 设置中完全一致（例如 zai/glm-4.6v 而非 zai/glm-4.6-v）。`)
+  }
+  const clean = text.trim()
+  if (clean) return clean
+  if (reasoningText.trim()) {
+    return `（视觉模型仅输出了思考过程，摘要如下）${reasoningText.trim().slice(0, 260)}`
+  }
+  return `截图已查看，但视觉模型 ${modelSpec} 未返回有效文本（finish=${finishReason?.kind || 'unknown'}）。`
 }
 
 async function runLlmJudge(ctx, runtime, candidate, judgePrompt) {
