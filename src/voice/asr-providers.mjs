@@ -191,32 +191,82 @@ registerAsrProvider('zhipu', {
 })
 
 registerAsrProvider('dashscope', {
-  label: '阿里云百炼 · DashScope Qwen3-ASR（支持听情绪）',
+  label: '阿里云百炼 · DashScope Qwen-ASR（支持 3.0 情绪与 3.1 原生多模态）',
   async transcribeDetailed({ wavBuffer, asrConfig, fetchImpl = fetch }) {
     if (!asrConfig?.apiKey) {
       throw new Error('阿里云百炼 ASR 需要填写 DashScope API Key')
     }
+    const model = String(asrConfig?.model || 'qwen3-asr-flash').trim()
     const rawBase = String(asrConfig.baseUrl || '').trim().replace(/\/+$/, '')
     if (/\/audio\/transcriptions$/i.test(rawBase)) {
       return postMultipartAsr({
         endpoint: rawBase,
         wavBuffer,
-        asrConfig: { ...asrConfig, model: asrConfig?.model || 'qwen3-asr-flash' },
+        asrConfig: { ...asrConfig, model },
         zhipuMode: false,
         fetchImpl,
       })
     }
-    const endpoint = rawBase
-      ? (/\/chat\/completions$/i.test(rawBase) ? rawBase : `${rawBase}/chat/completions`)
-      : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
-    const resp = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
+
+    const audioDataUrl = `data:audio/wav;base64,${wavBuffer.toString('base64')}`
+    const useNativeMultimodal = /qwen-audio-3/i.test(model) || /multimodal-generation/i.test(rawBase)
+
+    let endpoint
+    let headers
+    let payload
+    if (useNativeMultimodal) {
+      // Official DashScope native multimodal-generation HTTP protocol required by `qwen-audio-3.1-asr-flash`
+      // (OpenAI `/compatible-mode/v1/chat/completions` returns HTTP 404 model_not_supported for 3.1).
+      if (!rawBase) {
+        endpoint = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+      } else if (/\/generation$/i.test(rawBase)) {
+        endpoint = rawBase
+      } else {
+        const origin = rawBase.replace(/\/(compatible-mode\/v1(\/chat\/completions)?|api\/v1.*)$/i, '')
+        endpoint = `${origin}/api/v1/services/aigc/multimodal-generation/generation`
+      }
+      headers = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${asrConfig.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: asrConfig?.model || 'qwen3-asr-flash',
+        'X-DashScope-SSE': 'disable',
+      }
+      payload = {
+        model,
+        input: {
+          messages: [
+            {
+              role: 'system',
+              content: [{ text: STARDEW_ASR_HOTWORDS }],
+            },
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'input_audio',
+                  input_audio: { data: audioDataUrl },
+                },
+              ],
+            },
+          ],
+        },
+        parameters: {
+          asr_options: {
+            enable_itn: true,
+            ...(asrConfig?.language ? { language: asrConfig.language } : {}),
+          },
+        },
+      }
+    } else {
+      // OpenAI-compatible chat/completions protocol (`qwen3-asr-flash`, includes `annotations[].emotion`)
+      endpoint = rawBase
+        ? (/\/chat\/completions$/i.test(rawBase) ? rawBase : `${rawBase}/chat/completions`)
+        : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+      headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${asrConfig.apiKey}`,
+      }
+      payload = {
+        model,
         messages: [
           {
             role: 'system',
@@ -227,9 +277,7 @@ registerAsrProvider('dashscope', {
             content: [
               {
                 type: 'input_audio',
-                input_audio: {
-                  data: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
-                },
+                input_audio: { data: audioDataUrl },
               },
             ],
           },
@@ -239,7 +287,13 @@ registerAsrProvider('dashscope', {
           enable_itn: true,
           ...(asrConfig?.language ? { language: asrConfig.language } : {}),
         },
-      }),
+      }
+    }
+
+    const resp = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(asrConfig?.timeoutMs || 15000),
     })
     const raw = await resp.text()

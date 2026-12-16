@@ -227,7 +227,41 @@ test('ASR emotion parsing: Bailian qwen3-asr-flash annotations & SenseVoiceSmall
   assert.equal(detailed.emotion, 'angry')
   assert.equal(formatUserVocalToneHint(detailed), '[玩家语气：生气/急躁]')
 
-  // 4. VoiceController propagates userEmotion to onUserUtterance & status()
+  // 4. DashScope qwen-audio-3.1-asr-flash routes automatically to native multimodal-generation HTTP endpoint
+  const nativeCalls = []
+  const asr31Client = new AsrClient({
+    fetchImpl: async (url, init) => {
+      nativeCalls.push({ url, headers: init.headers, body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({
+        output: {
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: [{ text: '帮我看看明天是不是阿比盖尔生日' }],
+              annotations: [{ type: 'audio_info', language: 'zh', emotion: 'happy' }],
+            },
+          }],
+        },
+      }), { status: 200 })
+    },
+  })
+  const res31 = await asr31Client.transcribePcm16Detailed(pcm, {
+    provider: 'dashscope',
+    apiKey: 'sk-dash',
+    model: 'qwen-audio-3.1-asr-flash',
+    language: 'zh',
+  })
+  assert.equal(nativeCalls.length, 1)
+  assert.equal(nativeCalls[0].url, 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation')
+  assert.equal(nativeCalls[0].headers['X-DashScope-SSE'], 'disable')
+  assert.equal(nativeCalls[0].body.model, 'qwen-audio-3.1-asr-flash')
+  assert.equal(nativeCalls[0].body.input.messages[0].role, 'system')
+  assert.equal(nativeCalls[0].body.input.messages[1].content[0].type, 'input_audio')
+  assert.equal(nativeCalls[0].body.parameters.asr_options.enable_itn, true)
+  assert.equal(res31.text, '帮我看看明天是不是阿比盖尔生日')
+  assert.equal(res31.emotion, 'happy')
+
+  // 5. VoiceController propagates userEmotion to onUserUtterance & status()
   const dir = makeTempDir()
   try {
     const cm = new ConfigManager({
