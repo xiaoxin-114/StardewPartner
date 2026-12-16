@@ -80,7 +80,17 @@
 
 ---
 
-## 五、后续可选演进
-1. **StarDojo C# Mod 轻量化源码改造**（独立 C# SMAPI 工程）：挂钩 SMAPI `Warped` / `MenuChanged` / `TimeChanged` / `DayStarted` 推送至 `/api/game-event`，按需关闭默认截图载荷以进一步降低游戏内传输开销。
-2. **更多全双工 TTS/ASR 厂商扩展**：借助现有 `registerTtsProvider` / `registerAsrProvider` 注册表，按需接入豆包双向 WSS、MiniMax 海螺 Speech-02、讯飞 WebSocket、本地 GPT-SoVITS / Fish-Speech 专属协议等。
-3. **可选独立本地离线 KWS（Sherpa-ONNX 守护进程）**：如需纯离线唤醒词检测，可作为独立侧车接入现有 `VoiceController`。
+## 五、已落地能力（`v0.7.0` ~ `v0.8.0`，2026-12-13 ~ 2026-12-16）
+1. **StarDojo Mod v1.2.0 深度对接（`v0.7.0` ~ `v0.7.2`）**：按需单帧截屏 `capture_screenshot%<maxWidth>`、`get_config%` / `set_config%<base64_json>` 热配置同步、事件推送直用轻量快照（免定时轮询）、打通 `npcs` 好感度 / 商店真购买价 / `weather` 天气 / `MaxHealth` / `MaxStamina` / `SaveFolderName`。
+2. **通用联网搜索接入 & 下线冗余直连 Wiki 工具（`v0.7.3` ~ `v0.8.0`）**：在 `stardew-partner` Preset 中按官方规范挂载 `tool-web`（`@deepseek-ai/dsh-tool-web`，`searchTimeoutMs: 60000`），并移除受 Cloudflare 403 拦截的 `stardew_wiki_search` / `stardew_wiki_read`（核心工具精简至 9 个）。
+3. **提示词 SSOT 去重与默认人设可视化可编辑（`v0.8.0`）**：将 `cordis.patch.yml` 中的默认身份与“活人感”说话风格抽为动态变量 `{{stardew_base_persona}}`（`chat.basePersona`），在 `8766` 面板支持全文热编辑与一键恢复默认；单工具参数细则收敛回 `src/tools.mjs` Schema。
+4. **双向语音情绪增强与百炼模型族能力档案（`v0.8.0`）**：
+   - **TTS 通用三维声学 + 百炼模型能力档案**：`src/voice/emotion.mjs` 实现 8 情绪三维声学参数（`rate` / `pitch` / `volume`）与高对比度导演指令；`dashscope` 适配器按 `resolveDashScopeModelProfile` 分发：`qwen-audio-3.1-*` 支持高对比度自由 `instruction` + 可选开关细粒度副语言标签（`[excited]`/`[giggles]`/`[sighing]`/`[gasp]`），`cosyvoice-*` 自动切官方固定句式，`qwen3-tts-*-realtime` 按 `instruct` 能力透传；8766 面板支持自填试听台词分情绪 AB 对比与参数日志。
+   - **ASR 听情绪共情**：`src/voice/asr-providers.mjs` 解析百炼 `qwen3-asr-flash` `annotations[].emotion`（7 类情绪）及 `SenseVoiceSmall` `<|HAPPY|>`/`<|LAUGHTER|>` 等标签，自动在用户语音前附带 `[玩家语气：...]` 给主模型共情。
+5. **视觉副模型 `maxTokens` 可配置 & 卸载防 `EPIPE`（`v0.7.1`）**：开放 `vision.maxTokens` 配置项，加固常驻音频进程 `dispose()` 管道关闭流程。
+
+---
+
+## 六、后续可选扩展方向
+1. **更多全双工 TTS/ASR 厂商与可选离线 KWS**：按需接入豆包双向 WSS、MiniMax Speech-02、讯飞 WebSocket，以及可选本地 Sherpa-ONNX 唤醒词守护进程。
+2. **离线《星露谷 1.6》静态数据索引**：如需零延迟离线查原版价格/NPC 喜好，可按需挂载轻量本机 JSON 静态表替代网络往返。

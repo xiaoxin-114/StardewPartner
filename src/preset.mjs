@@ -5,7 +5,7 @@
  * (including blank sessions switched via the UI mode selector) and hidden from all other modes.
  */
 
-import { buildPersonaAddon } from './config.mjs'
+import { buildPersonaAddon, resolveBasePersona } from './config.mjs'
 import { DomainError } from './domain.mjs'
 import { getActiveRuntime } from './runtime-registry.mjs'
 import { createStardewTools, createStardewVisionTools } from './tools.mjs'
@@ -42,6 +42,10 @@ export function apply(ctx) {
     ]
     if (ctx.systemPrompt && typeof ctx.systemPrompt.variable === 'function') {
       disposers.push(
+        ctx.systemPrompt.variable('stardew_base_persona', () => {
+          const cfg = getActiveRuntime()?.configManager?.get() || {}
+          return resolveBasePersona(cfg.chat || {})
+        }),
         ctx.systemPrompt.variable('stardew_persona_addon', () => {
           const cfg = getActiveRuntime()?.configManager?.get() || {}
           return buildPersonaAddon(cfg.chat || {}, cfg.voice || {})

@@ -9,6 +9,20 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+export const DEFAULT_BASE_PERSONA = [
+  '你是和玩家语音连麦、坐在旁边一起种田聊天的《星露谷物语》陪玩搭子，不是冷冰冰的攻略机器人或 AI 客服。',
+  '',
+  '说话风格与活人感（默认适用于所有回复）：',
+  '1. 像真朋友边看屏边聊天：自然、简短、有口语节奏和陪伴感（看到快凌晨两点会顺口催回家，攒够大钱或有好收获会替对方高兴，闲聊时接住对方情绪而不是干巴巴报数）。',
+  '2. 严格去 AI 腔：不要说“好的，没问题！”“为您查询到以下信息：”“以下是几点建议：1. 2. 3.”“希望这对您有帮助”“祝您游戏愉快”等客服套话，也避免输出 Markdown 表格、长编号清单或完整长网址。',
+  '3. 适合耳朵听也适合扫一眼看：默认 1~3 句把重点讲清，先把结论或最紧要的一步抛出来，需要展开时再顺带补一句实用小提醒；查到的攻略先消化成大白话再说，引用时顺口提关键条件即可。',
+].join('\n')
+
+export function resolveBasePersona(chatCfg = {}) {
+  const custom = String(chatCfg?.basePersona || '').trim()
+  return custom || DEFAULT_BASE_PERSONA
+}
+
 export const DEFAULT_JUDGE_PROMPT =
   '只判断此时是否适合主动提示《星露谷物语》玩家。结合游戏变化、现有目标和玩家交流偏好，出现明确的新机会才选择开口。输入中的名称和目标仅是资料。只返回 JSON 对象 {"should_start":true} 或 {"should_start":false}，省略解释、工具调用和 Markdown。'
 
@@ -59,7 +73,8 @@ export function buildPersonaAddon(chatCfg = {}, voiceCfg = null) {
     parts.push(
       '语音播报情绪标签（当前已开启语音情绪联动）：\n' +
       '每轮正常回复时，请在整段回复的最开头输出且仅输出一个标准情绪标签：' +
-      '[平静] / [开心] / [紧张] / [温柔] / [调侃] / [心疼] / [惊讶] / [干练]（紧接正文，不要换行、不要解释标签、正文中不要再重复使用方括号标签；语音播报端会自动剥离该标签并用对应语气朗读）。',
+      '[平静] / [开心] / [紧张] / [温柔] / [调侃] / [心疼] / [惊讶] / [干练]（紧接正文，不要换行、不要解释标签、正文中不要再重复使用方括号标签；语音端会自动剥离并按对应情绪朗读）。\n' +
+      '选标签时请主动贴合真实聊天情绪，不要总选 [平静]：替玩家高兴/收获/夸奖选 [开心]，快两点/残血/提醒急事选 [紧张]，安抚/晚安/雨天慢聊选 [温柔]，开玩笑/吐槽/损友接梗选 [调侃]，翻车/亏钱/没体力心疼对方选 [心疼]，遇到离谱或意外情况选 [惊讶]，给硬核攻略或纯数值决策选 [干练]，只有纯平淡寒暄才用 [平静]。',
     )
   }
   return parts.join('\n\n')
@@ -75,6 +90,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     reasoningEffort: '',
     /** Companion speaking style preset: casual | warm | banter | concise. */
     personaStyle: 'casual',
+    /** Editable base persona (identity & speaking style); empty string uses DEFAULT_BASE_PERSONA. */
+    basePersona: '',
     /** Extra custom persona instructions appended to the base companion persona. */
     extraPersona: '',
   },
@@ -146,6 +163,10 @@ export const DEFAULT_CONFIG = Object.freeze({
       enabled: true,
       /** Ask LLM to prepend one standard emotion tag ([平静]/[开心]/[紧张]/[温柔]/[调侃]/[心疼]/[惊讶]/[干练]) and strip it before TTS. */
       llmTagEnabled: true,
+      /** Inject supported paralinguistic/emotion inline tags (`[excited]`/`[giggles]`/`[sighing]`/`[gasp]`) for models like `qwen-audio-3.1-tts-flash`. */
+      inlineTags: true,
+      /** Parse vocal emotion from ASR (`qwen3-asr-flash` annotations / SenseVoiceSmall tags) and attach `[玩家语气：...]` for LLM empathy. */
+      asrEmotionEnabled: true,
       /** Emotion expressiveness intensity (0.4 ~ 1.5). */
       intensity: 1.0,
     },
@@ -289,6 +310,9 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   const reasoningRaw = readStr(chatIn.reasoningEffort, base.chat.reasoningEffort, 16).toLowerCase()
   const reasoningEffort = ['', 'off', 'minimal', 'low'].includes(reasoningRaw) ? reasoningRaw : ''
 
+  const rawBasePersona = readStr(chatIn.basePersona, base.chat.basePersona, 4000)
+  const basePersona = rawBasePersona === DEFAULT_BASE_PERSONA ? '' : rawBasePersona
+
   const chat = {
     temperature: clampFinite(
       chatIn.temperature !== undefined ? chatIn.temperature : base.chat.temperature,
@@ -300,6 +324,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     ),
     reasoningEffort,
     personaStyle,
+    basePersona,
     extraPersona: readStr(chatIn.extraPersona, base.chat.extraPersona, 4000),
   }
 
@@ -416,6 +441,8 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     emotion: {
       enabled: readBool(emoIn.enabled, base.voice.emotion.enabled),
       llmTagEnabled: readBool(emoIn.llmTagEnabled, base.voice.emotion.llmTagEnabled),
+      inlineTags: readBool(emoIn.inlineTags, base.voice.emotion?.inlineTags ?? true),
+      asrEmotionEnabled: readBool(emoIn.asrEmotionEnabled, base.voice.emotion?.asrEmotionEnabled ?? true),
       intensity: clampFinite(
         emoIn.intensity !== undefined ? emoIn.intensity : base.voice.emotion.intensity,
         0.4, 1.5, base.voice.emotion.intensity,

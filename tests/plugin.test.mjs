@@ -14,7 +14,6 @@ import { getActiveRuntime } from '../src/runtime-registry.mjs'
 import { startStatusPanel } from '../src/status-panel.mjs'
 import { Store } from '../src/store.mjs'
 import { createStardewTools } from '../src/tools.mjs'
-import { WikiSource } from '../src/wiki-source.mjs'
 
 function makeTempDir(prefix = 'stardew-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -426,8 +425,8 @@ test('DSH plugin applies live temperature via agent/request and serves status/co
     })
     applyPresetPlugin(fakeCtx)
 
-    // 1. All 11 core + 2 conditional vision tools registered cleanly inside preset-scoped plugin and execute against shared runtime
-    assert.equal(registeredTools.length, 13)
+    // 1. All 9 core (wiki tools removed in v0.8.0) + 2 conditional vision tools registered cleanly inside preset-scoped plugin and execute against shared runtime
+    assert.equal(registeredTools.length, 11)
     assert.ok(registeredTools.some(t => t.name === 'stardew_save_goal'))
     assert.ok(registeredTools.some(t => t.name === 'stardew_create_reminder'))
     assert.ok(registeredTools.some(t => t.name === 'stardew_list_screenshots'))
@@ -512,40 +511,6 @@ test('SmapiIdentity tracks save loads and returning to title', () => {
     const id2 = smapi.read()
     assert.equal(id2.status, 'title')
     assert.equal(id2.directory_name, null)
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('WikiSource parses search and read results with cache', async () => {
-  const dir = makeTempDir()
-  try {
-    let calls = 0
-    const mockFetch = async (url) => {
-      calls += 1
-      const u = new URL(url)
-      if (u.searchParams.get('list') === 'search') {
-        return new Response(JSON.stringify({
-          query: { search: [{ title: '阿比盖尔', snippet: '住在皮埃尔的杂货店' }] },
-        }), { status: 200 })
-      }
-      return new Response(JSON.stringify({
-        parse: {
-          title: '阿比盖尔',
-          text: '<div><p>生日在秋季13日。</p><h2>礼物</h2><table><tr><th>喜好</th><th>物品</th></tr><tr><td>最爱</td><td>紫水晶</td></tr></table></div>',
-        },
-      }), { status: 200 })
-    }
-    const wiki = new WikiSource(dir, { fetchImpl: mockFetch })
-    const s1 = await wiki.search('阿比盖尔')
-    assert.equal(s1.items[0].title, '阿比盖尔')
-    assert.equal(s1.cached, false)
-    const s2 = await wiki.search('阿比盖尔')
-    assert.equal(s2.cached, true)
-
-    const p1 = await wiki.readPage(s1.items[0].page_ref, { section: '礼物' })
-    assert.match(p1.text, /紫水晶/)
-    assert.equal(calls, 2)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

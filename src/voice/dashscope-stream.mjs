@@ -17,7 +17,7 @@
 
 import crypto from 'node:crypto'
 
-import { mapEmotionForProvider } from './emotion.mjs'
+import { applyInlineEmotionTag, mapEmotionForProvider, resolveDashScopeModelProfile } from './emotion.mjs'
 import { sanitizeSpeechText } from './wav.mjs'
 import { openWebSocket } from './ws-client.mjs'
 
@@ -26,8 +26,8 @@ export function supportsDashScopeDuplexStream(ttsConfig = {}) {
   if (!ttsConfig?.apiKey) return false
   const endpoint = String(ttsConfig.baseUrl || '').trim()
   if (/^https?:\/\//i.test(endpoint)) return false
-  const model = String(ttsConfig.model || 'qwen-audio-3.1-tts-flash').trim()
-  return /qwen-audio-3|cosyvoice|realtime/i.test(model) || /^wss?:\/\//i.test(endpoint)
+  const profile = resolveDashScopeModelProfile(ttsConfig.model, endpoint)
+  return profile.supportsDuplex || /^wss?:\/\//i.test(endpoint)
 }
 
 function clampSpeed(baseSpeed, delta = 0) {
@@ -53,11 +53,14 @@ export class DashScopeDuplexSession {
 
     this.model = String(this.ttsConfig.model || 'qwen-audio-3.1-tts-flash').trim()
     const endpoint = String(this.ttsConfig.baseUrl || '').trim()
-    this.isRealtime = /realtime/i.test(this.model) || /\/realtime(\?|$)/i.test(endpoint)
-    this.isQwenAudio31 = /qwen-audio-3/i.test(this.model)
-    this.sampleRate = (this.isRealtime || this.isQwenAudio31) ? 24000 : 22050
-    const defaultVoice = this.isQwenAudio31 ? 'longanhuan_v3.1' : (/cosyvoice/i.test(this.model) ? 'longanyang' : 'Cherry')
-    this.voice = String(this.ttsConfig.voice || defaultVoice).trim()
+    this.profile = resolveDashScopeModelProfile(this.model, endpoint)
+    this.isRealtime = this.profile.isRealtime
+    this.isQwenAudio31 = this.profile.family === 'qwen-audio-3.1'
+    this.sampleRate = this.profile.sampleRate
+    this.voice = String(this.ttsConfig.voice || this.profile.defaultVoice).trim()
+    this._inlineTag = ''
+    this._inlineTagApplied = false
+    this.appliedParams = null
 
     this.endpoint = this.isRealtime
       ? (endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime')
@@ -87,12 +90,27 @@ export class DashScopeDuplexSession {
   async start() {
     if (this._aborted) return
     const mapped = this.emotionEnabled
-      ? mapEmotionForProvider('dashscope', this.emotion, { intensity: this.ttsConfig.emotionIntensity })
-      : { instructions: '', rateDelta: 0 }
+      ? mapEmotionForProvider('dashscope', this.emotion, {
+          intensity: this.ttsConfig.emotionIntensity,
+          model: this.model,
+          endpoint: this.endpoint,
+          inlineTags: this.ttsConfig.emotionInlineTags !== false,
+        })
+      : { instructions: '', rateDelta: 0, pitch: 1.0, volume: 50, inlineTag: '' }
     const speed = clampSpeed(this.ttsConfig.speed, mapped.rateDelta)
-    const instruct = this.emotionEnabled && (this.isQwenAudio31 || /v3|instruct/i.test(this.model))
-      ? mapped.instructions
-      : ''
+    const pitch = Number.isFinite(mapped.pitch) ? mapped.pitch : 1.0
+    const volume = Number.isFinite(mapped.volume) ? mapped.volume : 50
+    const instruct = this.emotionEnabled ? (mapped.instructions || '') : ''
+    this._inlineTag = this.emotionEnabled ? (mapped.inlineTag || '') : ''
+    this.appliedParams = {
+      family: this.profile.family,
+      emotion: this.emotion,
+      speed,
+      pitch,
+      volume,
+      hasInstruction: Boolean(instruct),
+      inlineTag: this._inlineTag,
+    }
 
     const connectUrl = this.isRealtime && !this.endpoint.includes('model=')
       ? `${this.endpoint}${this.endpoint.includes('?') ? '&' : '?'}model=${encodeURIComponent(this.model)}`
@@ -118,13 +136,13 @@ export class DashScopeDuplexSession {
     this._timer.unref?.()
 
     if (this.isRealtime) {
-      this._wireRealtime(ws, { speed, instruct })
+      this._wireRealtime(ws, { speed, pitch, volume, instruct })
     } else {
-      this._wireInference(ws, { speed, instruct })
+      this._wireInference(ws, { speed, pitch, volume, instruct })
     }
   }
 
-  _wireInference(ws, { speed, instruct }) {
+  _wireInference(ws, { speed, pitch, volume, instruct }) {
     ws.onBinary((chunk) => {
       if (this._aborted || !chunk?.length) return
       this._receivedAudioBytes += chunk.length
@@ -165,9 +183,9 @@ export class DashScopeDuplexSession {
       voice: this.voice,
       format: 'pcm',
       sample_rate: this.sampleRate,
-      volume: 50,
+      volume,
       rate: speed,
-      pitch: 1.0,
+      pitch,
     }
     if (instruct) params.instruction = instruct
     ws.sendText(JSON.stringify({
@@ -183,7 +201,7 @@ export class DashScopeDuplexSession {
     }))
   }
 
-  _wireRealtime(ws, { speed, instruct }) {
+  _wireRealtime(ws, { speed, pitch, volume, instruct }) {
     let sessionSent = false
     const sendSession = () => {
       if (sessionSent || this._aborted) return
@@ -195,8 +213,8 @@ export class DashScopeDuplexSession {
         response_format: 'pcm',
         sample_rate: this.sampleRate,
         speech_rate: speed,
-        volume: 50,
-        pitch_rate: 1.0,
+        volume,
+        pitch_rate: pitch,
       }
       if (instruct) session.instructions = instruct
       ws.sendText(JSON.stringify({
@@ -283,7 +301,11 @@ export class DashScopeDuplexSession {
   _flushPendingToWs() {
     if (!this._ws || !this._ready || this._aborted) return
     while (this._pendingText.length > 0) {
-      const piece = this._pendingText.shift()
+      let piece = this._pendingText.shift()
+      if (!this._inlineTagApplied && this._inlineTag && piece) {
+        this._inlineTagApplied = true
+        piece = applyInlineEmotionTag(piece, this._inlineTag)
+      }
       if (this.isRealtime) {
         this._ws.sendText(JSON.stringify({
           event_id: crypto.randomUUID(),

@@ -113,55 +113,6 @@ export function createStardewTools(runtimeOrGetter) {
     }),
 
     makeTool({
-      name: 'stardew_wiki_search',
-      description: '搜索星露谷官方 Wiki（中英文站点），用于查原版物品价格、NPC 喜好、生日、节日、配方与机制。',
-      parameters: {
-        properties: {
-          query: {
-            type: 'string',
-            description: '搜索关键词，例如 "阿比盖尔"、"鸡舍"、"草莓"。',
-          },
-          language: {
-            type: 'string',
-            enum: ['zh', 'en'],
-            description: '可选：限定中文(zh)或英文(en)官方站点；省略则按关键词自动选择并回退。',
-          },
-          limit: {
-            type: 'integer',
-            description: '可选：返回条数（1~10，默认 5）。',
-          },
-        },
-        required: ['query'],
-      },
-      async execute(args) {
-        if (!args.query) throw new DomainError('invalid_input', '请提供搜索关键词 query。')
-        return getRuntime().wiki.search(args.query, { language: args.language || null, limit: args.limit || 5 })
-      },
-    }),
-
-    makeTool({
-      name: 'stardew_wiki_read',
-      description: '读取星露谷官方 Wiki 页面正文与表格。page_ref 必须来自 stardew_wiki_search 返回的 page_ref 或官方 Wiki URL。',
-      parameters: {
-        properties: {
-          page_ref: {
-            type: 'string',
-            description: '必填：官方 Wiki 页面链接（来自 stardew_wiki_search）。',
-          },
-          section: {
-            type: 'string',
-            description: '可选：只读取指定章节标题（例如 "礼物"、"日程"）。',
-          },
-        },
-        required: ['page_ref'],
-      },
-      async execute(args) {
-        if (!args.page_ref) throw new DomainError('invalid_input', '请提供官方 Wiki 页面地址 page_ref。')
-        return getRuntime().wiki.readPage(args.page_ref, { section: args.section || null })
-      },
-    }),
-
-    makeTool({
       name: 'stardew_save_goal',
       description:
         '创建或管理玩家目标（create/update/complete/pause/resume/cancel/confirm_rollback）。'

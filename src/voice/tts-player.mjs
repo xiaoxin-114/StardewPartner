@@ -174,9 +174,9 @@ export class TtsPlayer {
           throw outcome.err
         }
 
-        const { audio, format, provider } = outcome.res
+        const { audio, format, provider, appliedParams = null } = outcome.res
         if (!audio || audio.length === 0 || myEpoch !== this._epoch || playController.signal.aborted) {
-          return { spoken: false, aborted: playController.signal.aborted, provider }
+          return { spoken: false, aborted: playController.signal.aborted, provider, appliedParams }
         }
 
         fs.mkdirSync(this.tmpDir, { recursive: true })
@@ -184,7 +184,7 @@ export class TtsPlayer {
         fs.writeFileSync(audioFile, audio)
         try {
           const res = await this._playAudioFile(audioFile, format, playController.signal)
-          return { spoken: !res.aborted, aborted: res.aborted, provider, emotion }
+          return { spoken: !res.aborted, aborted: res.aborted, provider, emotion, appliedParams }
         } finally {
           try { fs.unlinkSync(audioFile) } catch { /* ignore */ }
         }

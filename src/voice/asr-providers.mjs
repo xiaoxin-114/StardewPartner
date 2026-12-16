@@ -1,16 +1,105 @@
 /**
- * Pluggable Multi-Vendor ASR Provider Registry (Phase 3).
+ * Pluggable Multi-Vendor ASR Provider Registry (Phase 3 + v0.8.0 Vocal Emotion Parsing).
  *
  * Built-in adapters (zero external dependencies):
- *   - 'openai'    : Standard OpenAI Whisper multipart `/audio/transcriptions` (OpenAI / SiliconFlow / local Whisper)
+ *   - 'openai'    : Standard OpenAI Whisper multipart `/audio/transcriptions` (OpenAI / SiliconFlow / SenseVoiceSmall / local Whisper)
  *   - 'zhipu'     : Zhipu BigModel `glm-asr-2512` (`stream=false`, no `response_format`)
- *   - 'dashscope' : Alibaba Cloud Bailian OpenAI-compatible transcription / Qwen-ASR
+ *   - 'dashscope' : Alibaba Cloud Bailian Qwen3-ASR-Flash (`annotations[].emotion` + `language`)
  *   - 'doubao'    : Volcengine Doubao Flash ASR HTTP (`openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash`)
  */
 
 import crypto from 'node:crypto'
 
 const registry = new Map()
+
+export const ASR_EMOTION_LABELS = Object.freeze({
+  neutral: '平静',
+  happy: '开心',
+  sad: '低落/难过',
+  angry: '生气/急躁',
+  surprised: '惊讶',
+  fearful: '紧张/慌张',
+  disgusted: '嫌弃/无奈',
+})
+
+export const ASR_EVENT_LABELS = Object.freeze({
+  laughter: '笑声',
+  sigh: '叹气',
+  cry: '哽咽',
+})
+
+const VALID_ASR_EMOTIONS = new Set(Object.keys(ASR_EMOTION_LABELS))
+const SENSEVOICE_TAG_RE = /<\|([^|>]+)\|>/g
+
+/**
+ * Parse & strip SenseVoiceSmall inline tags such as `<|zh|><|HAPPY|><|LAUGHTER|><|woitn|>太棒啦`.
+ * Returns clean human text alongside normalized emotion and paralinguistic audio events.
+ */
+export function parseSenseVoiceTags(rawText) {
+  const src = String(rawText || '')
+  let emotion = null
+  let language = null
+  const audioEvents = []
+  const cleaned = src.replace(SENSEVOICE_TAG_RE, (_full, inner) => {
+    const token = String(inner || '').trim().toLowerCase()
+    if (VALID_ASR_EMOTIONS.has(token)) {
+      emotion = token
+    } else if (token === 'laughter' || token === 'laugh') {
+      if (!audioEvents.includes('laughter')) audioEvents.push('laughter')
+    } else if (token === 'sigh') {
+      if (!audioEvents.includes('sigh')) audioEvents.push('sigh')
+    } else if (token === 'cry') {
+      if (!audioEvents.includes('cry')) audioEvents.push('cry')
+    } else if (/^(zh|en|ja|ko|yue)$/.test(token)) {
+      language = token
+    }
+    return ''
+  }).replace(/\s+/g, ' ').trim()
+
+  return { text: cleaned, emotion, audioEvents, language }
+}
+
+/**
+ * Extract official DashScope Qwen3-ASR-Flash `annotations` (`type === 'audio_info'`).
+ * Supports both OpenAI-compatible `choices[0].message.annotations` and native `output.choices[0].message.annotations`.
+ */
+export function extractDashScopeAsrMeta(parsed) {
+  const annotations =
+    parsed?.choices?.[0]?.message?.annotations
+    || parsed?.output?.choices?.[0]?.message?.annotations
+    || []
+  let emotion = null
+  let language = null
+  if (Array.isArray(annotations)) {
+    for (const item of annotations) {
+      if (!item || typeof item !== 'object') continue
+      if (item.type && item.type !== 'audio_info') continue
+      const emo = String(item.emotion || '').trim().toLowerCase()
+      if (VALID_ASR_EMOTIONS.has(emo)) emotion = emo
+      if (typeof item.language === 'string' && item.language.trim()) {
+        language = item.language.trim().toLowerCase()
+      }
+    }
+  }
+  return { emotion, language }
+}
+
+/**
+ * Format a compact `[玩家语气：...]` hint for the LLM when non-neutral emotion or notable audio events are detected.
+ * Returns `''` for plain neutral speech so ordinary turns carry zero extra noise.
+ */
+export function formatUserVocalToneHint({ emotion = null, audioEvents = [] } = {}) {
+  const emoKey = emotion && VALID_ASR_EMOTIONS.has(emotion) ? emotion : null
+  const events = Array.isArray(audioEvents)
+    ? audioEvents.map(ev => ASR_EVENT_LABELS[ev]).filter(Boolean)
+    : []
+  const hasNonNeutral = Boolean(emoKey && emoKey !== 'neutral')
+  if (!hasNonNeutral && events.length === 0) return ''
+  const parts = []
+  if (hasNonNeutral) parts.push(ASR_EMOTION_LABELS[emoKey])
+  if (events.length > 0) parts.push(`带${events.join('、')}`)
+  return `[玩家语气：${parts.join('，')}]`
+}
 
 export function registerAsrProvider(id, adapter) {
   registry.set(String(id).toLowerCase(), adapter)
@@ -60,26 +149,32 @@ async function postMultipartAsr({ endpoint, wavBuffer, asrConfig, zhipuMode = fa
   if (!resp.ok) {
     throw new Error(`语音识别接口返回 HTTP ${resp.status}：${rawText.slice(0, 180)}`)
   }
+  let textOut = rawText.trim()
   try {
     const parsed = JSON.parse(rawText)
-    return String(parsed?.text || '').trim()
+    textOut = String(parsed?.text || '').trim()
   } catch {
-    return rawText.trim()
+    // plain text response
   }
+  return parseSenseVoiceTags(textOut)
 }
 
 registerAsrProvider('openai', {
   label: 'OpenAI 兼容（硅基流动 / OpenAI / 本机 Whisper）',
-  async transcribe({ wavBuffer, asrConfig, fetchImpl = fetch }) {
+  async transcribeDetailed({ wavBuffer, asrConfig, fetchImpl = fetch }) {
     const endpoint = resolveTranscriptionsUrl(asrConfig?.baseUrl)
     const autoZhipu = /bigmodel\.cn/i.test(endpoint)
     return postMultipartAsr({ endpoint, wavBuffer, asrConfig, zhipuMode: autoZhipu, fetchImpl })
+  },
+  async transcribe(opts) {
+    const res = await this.transcribeDetailed(opts)
+    return res.text
   },
 })
 
 registerAsrProvider('zhipu', {
   label: '智谱 BigModel（glm-asr-2512）',
-  async transcribe({ wavBuffer, asrConfig, fetchImpl = fetch }) {
+  async transcribeDetailed({ wavBuffer, asrConfig, fetchImpl = fetch }) {
     const endpoint = resolveTranscriptionsUrl(asrConfig?.baseUrl, 'https://open.bigmodel.cn/api/paas/v4')
     return postMultipartAsr({
       endpoint,
@@ -89,16 +184,19 @@ registerAsrProvider('zhipu', {
       fetchImpl,
     })
   },
+  async transcribe(opts) {
+    const res = await this.transcribeDetailed(opts)
+    return res.text
+  },
 })
 
 registerAsrProvider('dashscope', {
-  label: '阿里云百炼 · DashScope Qwen3-ASR',
-  async transcribe({ wavBuffer, asrConfig, fetchImpl = fetch }) {
+  label: '阿里云百炼 · DashScope Qwen3-ASR（支持听情绪）',
+  async transcribeDetailed({ wavBuffer, asrConfig, fetchImpl = fetch }) {
     if (!asrConfig?.apiKey) {
       throw new Error('阿里云百炼 ASR 需要填写 DashScope API Key')
     }
     const rawBase = String(asrConfig.baseUrl || '').trim().replace(/\/+$/, '')
-    // If user explicitly provided an `/audio/transcriptions` endpoint, keep multipart fallback
     if (/\/audio\/transcriptions$/i.test(rawBase)) {
       return postMultipartAsr({
         endpoint: rawBase,
@@ -108,7 +206,6 @@ registerAsrProvider('dashscope', {
         fetchImpl,
       })
     }
-    // Official DashScope Qwen3-ASR-Flash protocol: OpenAI-compatible chat/completions with `input_audio` data URL
     const endpoint = rawBase
       ? (/\/chat\/completions$/i.test(rawBase) ? rawBase : `${rawBase}/chat/completions`)
       : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
@@ -150,17 +247,33 @@ registerAsrProvider('dashscope', {
       throw new Error(`阿里云百炼 ASR 返回 HTTP ${resp.status}：${raw.slice(0, 180)}`)
     }
     const parsed = JSON.parse(raw)
-    const content = parsed?.choices?.[0]?.message?.content
+    const content =
+      parsed?.choices?.[0]?.message?.content
+      ?? parsed?.output?.choices?.[0]?.message?.content
+    let rawText = ''
     if (Array.isArray(content)) {
-      return content.map(b => b?.text || '').join('').trim()
+      rawText = content.map(b => b?.text || '').join('').trim()
+    } else {
+      rawText = String(content || parsed?.text || '').trim()
     }
-    return String(content || parsed?.text || '').trim()
+    const tagParsed = parseSenseVoiceTags(rawText)
+    const meta = extractDashScopeAsrMeta(parsed)
+    return {
+      text: tagParsed.text,
+      emotion: meta.emotion || tagParsed.emotion || null,
+      audioEvents: tagParsed.audioEvents,
+      language: meta.language || tagParsed.language || null,
+    }
+  },
+  async transcribe(opts) {
+    const res = await this.transcribeDetailed(opts)
+    return res.text
   },
 })
 
 registerAsrProvider('doubao', {
   label: '火山引擎 · 豆包极速语音识别（Flash ASR）',
-  async transcribe({ wavBuffer, asrConfig, fetchImpl = fetch }) {
+  async transcribeDetailed({ wavBuffer, asrConfig, fetchImpl = fetch }) {
     if (!asrConfig?.apiKey) {
       throw new Error('豆包语音识别需要填写 Access Token（API Key）')
     }
@@ -190,6 +303,15 @@ registerAsrProvider('doubao', {
       throw new Error(`豆包 ASR 返回 HTTP ${resp.status}：${raw.slice(0, 180)}`)
     }
     const parsed = JSON.parse(raw)
-    return String(parsed?.result?.text || '').trim()
+    return {
+      text: String(parsed?.result?.text || '').trim(),
+      emotion: null,
+      audioEvents: [],
+      language: null,
+    }
+  },
+  async transcribe(opts) {
+    const res = await this.transcribeDetailed(opts)
+    return res.text
   },
 })

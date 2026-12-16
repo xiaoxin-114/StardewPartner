@@ -6,7 +6,7 @@
 
 import http from 'node:http'
 
-import { redactConfigForClient } from './config.mjs'
+import { DEFAULT_BASE_PERSONA, redactConfigForClient } from './config.mjs'
 
 function jsonResponse(res, status, payload) {
   const body = Buffer.from(JSON.stringify(payload), 'utf8')
@@ -110,6 +110,7 @@ const PANEL_HTML = `<!doctype html>
       <div class="row" style="margin-top:12px">
         <select id="testEmotion" style="width:auto;margin-top:0">
           <option value="">自动情绪</option>
+          <option value="neutral">自然平静</option>
           <option value="excited">开心激动</option>
           <option value="urgent">紧张催促</option>
           <option value="gentle">温柔轻声</option>
@@ -120,6 +121,9 @@ const PANEL_HTML = `<!doctype html>
         </select>
         <button class="sec" id="testTtsBtn">测试语音播报</button>
         <button class="danger" id="stopTtsBtn">停止播报</button>
+      </div>
+      <div class="row">
+        <input type="text" id="testTtsText" placeholder="试听台词（留空用默认句；切换上方情绪可直接 AB 对比同一句话）" style="flex:1;margin-top:0" />
       </div>
       <div class="row">
         <input type="text" id="simText" placeholder="模拟唤醒词输入，例如：小星，我现在有多少钱？" style="flex:1;margin-top:0" />
@@ -175,7 +179,12 @@ const PANEL_HTML = `<!doctype html>
             <option value="concise">干练速通党（极简高效 · 直给结论）</option>
           </select>
         </label>
-        <label>自定义补充人设 / 回答要求（可热更新，不影响底层工具规则）
+        <label style="display:flex;justify-content:space-between;align-items:center">
+          <span>默认人设（身份与活人感底座，底层工具与事实规则独立保护）</span>
+          <button type="button" class="sec mini" id="resetBasePersonaBtn">恢复默认人设</button>
+        </label>
+        <textarea id="basePersona" style="min-height:110px" placeholder="默认陪玩人设与说话风格"></textarea>
+        <label>自定义补充人设 / 回答要求（追加在默认人设后，可热更新）
           <textarea id="extraPersona" placeholder="例如：叫我老王，别剧透姜岛剧情，重点帮我盯紧社区中心献祭进度"></textarea>
         </label>
         <label>StarDojo 端口（默认 10783）
@@ -239,8 +248,10 @@ const PANEL_HTML = `<!doctype html>
         <label class="check"><input type="checkbox" id="voiceSpeakReplies" /> 自动语音播报助手回复与到期提醒</label>
         <label class="check"><input type="checkbox" id="voiceStreamingTts" /> <b>流式低延迟播报</b>（百炼 WSS 走单连接全双工 PCM 直出，无句间停顿）</label>
         <label class="check"><input type="checkbox" id="voiceAttachLiveContext" /> <b>语音附带本轮实时状态</b>（问时间/金币/位置/体力直接一轮答出，省一次工具调用）</label>
-        <label class="check"><input type="checkbox" id="voiceEmotionEnabled" /> <b>动态情绪联动</b>（支持 8 类细腻情绪，驱动百炼/豆包/OpenAI/Edge 语气）</label>
+        <label class="check"><input type="checkbox" id="voiceEmotionEnabled" /> <b>动态情绪联动</b>（8 类情绪：语速 + 音高 + 音量 + 导演指令多维联动）</label>
         <label class="check"><input type="checkbox" id="voiceLlmEmotionTag" /> <b>LLM 句首标准情绪标签</b>（由大模型判断语境输出标签，播报前自动剥离）</label>
+        <label class="check"><input type="checkbox" id="voiceEmotionInlineTags" /> <b>百炼 3.1 细粒度副语言标签</b>（强情绪轻度注入 <code>[excited]</code>/<code>[giggles]</code>/<code>[sighing]</code>/<code>[gasp]</code>，觉得戏太足可关）</label>
+        <label class="check"><input type="checkbox" id="voiceAsrEmotion" /> <b>ASR 听情绪共情</b>（解析百炼 <code>qwen3-asr-flash</code> 情绪标注 / SenseVoice 标签，附带 <code>[玩家语气]</code> 给主模型）</label>
         <label class="check"><input type="checkbox" id="voiceLinkPersona" /> 随搭子风格自动联动 Edge 神经音色</label>
         <label class="check"><input type="checkbox" id="voiceChime" /> 唤醒成功播放提示音</label>
 
@@ -444,7 +455,7 @@ async function loadStatus(forceForm = false) {
     ['TTS & 情绪', '引擎 <code>' + esc(v.tts_provider || 'edge') + '</code> · 链路 <code>' + esc(v.playback_mode || (v.streaming_tts ? 'streaming' : 'batch')) + '</code> · 情绪 <code>' + esc(v.last_emotion_label || v.last_emotion || '自然') + '</code>' + (v.last_emotion_reason ? ' (' + esc(v.last_emotion_reason) + ')' : '')],
     ['硬件状态', '辅助进程: <code>' + (v.helper_running ? '运行中' : '未启动') + '</code> · 麦克风: <code>' + (v.mic_available ? '已就绪' : '未捕获') + '</code> (帧 ' + (v.audio_chunks_seen || 0) + ')'],
     ['实时音量', '当前 <code>' + (v.current_rms ?? 0) + '</code> · 峰值 <code>' + (v.peak_rms ?? 0) + '</code> · 底噪 <code>' + (v.noise_floor ?? 0) + '</code> · 触发线 <code>' + (v.effective_threshold ?? 0) + '</code><div class="meter"><div style="width:' + pct + '%"></div></div>'],
-    ['最近识别', v.last_transcript ? esc(v.last_transcript) + ' (' + esc(v.last_triggered_by || '-') + ')' : '-'],
+    ['最近识别', v.last_transcript ? esc(v.last_transcript) + ' (' + esc(v.last_triggered_by || '-') + (v.last_user_emotion_label ? ' · 玩家语气:' + esc(v.last_user_emotion_label) : '') + ')' : '-'],
     ['最近播报', v.last_spoken ? esc(v.last_spoken) : '-'],
     ['日志文件', v.debug_log_path ? '<code>' + esc(v.debug_log_path) + '</code>' : '-'],
     ['异常信息', v.last_error ? '<span style="color:var(--err)">' + esc(v.last_error) + '</span>' : '无'],
@@ -468,11 +479,13 @@ async function loadStatus(forceForm = false) {
 
   if (!hydratedForm || forceForm) {
     hydratedForm = true;
+    window.__defaultBasePersona = d.default_base_persona || '';
     const c = d.config;
     $('chatTemp').value = c.chat.temperature ?? '';
     $('chatMaxTokens').value = c.chat.maxTokens ?? '';
     $('chatReasoningEffort').value = c.chat.reasoningEffort || '';
     $('personaStyle').value = c.chat.personaStyle || 'casual';
+    $('basePersona').value = c.chat.basePersona || window.__defaultBasePersona || '';
     $('extraPersona').value = c.chat.extraPersona || '';
     $('gamePort').value = c.game.port;
     $('smapiLogPath').value = c.game.smapiLogPath || '';
@@ -497,6 +510,8 @@ async function loadStatus(forceForm = false) {
     $('voiceAttachLiveContext').checked = c.voice.attachLiveContext !== false;
     $('voiceEmotionEnabled').checked = c.voice.emotion?.enabled !== false;
     $('voiceLlmEmotionTag').checked = c.voice.emotion?.llmTagEnabled !== false;
+    $('voiceEmotionInlineTags').checked = c.voice.emotion?.inlineTags !== false;
+    $('voiceAsrEmotion').checked = c.voice.emotion?.asrEmotionEnabled !== false;
     $('voiceEmotionIntensity').value = c.voice.emotion?.intensity ?? 1.0;
     $('voiceLinkPersona').checked = !!c.voice.linkPersonaVoice;
     $('voiceChime').checked = !!c.voice.chimeOnWake;
@@ -551,6 +566,11 @@ $('ttsProvider').onchange = syncProviderVisibility;
 $('asrProvider').onchange = syncProviderVisibility;
 
 $('refreshBtn').onclick = () => loadStatus(true);
+$('resetBasePersonaBtn').onclick = () => {
+  $('basePersona').value = window.__defaultBasePersona || '';
+  $('saveMsg').style.color = 'var(--warn)';
+  $('saveMsg').textContent = '已恢复默认人设文案（点击下方「保存并热生效」即可生效）';
+};
 $('syncModBtn').onclick = async () => {
   $('modSyncMsg').textContent = '正在同步到 Mod...';
   const r = await (await fetch('/api/mod/sync-config', { method: 'POST' })).json();
@@ -665,13 +685,16 @@ $('presetLocal').onclick = () => {
 };
 $('testTtsBtn').onclick = async () => {
   const emo = $('testEmotion').value;
+  const customText = $('testTtsText').value.trim();
   $('voiceTestMsg').textContent = '正在合成并试听语音...';
   const r = await (await fetch('/api/voice/test-tts', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ emotion: emo || null }),
+    body: JSON.stringify({ emotion: emo || null, ...(customText ? { text: customText } : {}) }),
   })).json();
+  const ap = r.appliedParams;
+  const apStr = ap ? (' · rate=' + ap.speed + ' pitch=' + ap.pitch + ' vol=' + ap.volume + (ap.hasInstruction ? ' inst=on' : '') + (ap.inlineTag ? ' ' + ap.inlineTag : '')) : '';
   $('voiceTestMsg').textContent = r.ok
-    ? '播报完成 (' + (r.provider || 'edge') + (r.emotion ? ' · ' + r.emotion : '') + (r.fallbackFrom ? ' · 已从 ' + r.fallbackFrom + ' 降级' : '') + ')'
+    ? '播报完成 (' + (r.provider || 'edge') + (r.emotion ? ' · ' + r.emotion : '') + apStr + (r.fallbackFrom ? ' · 已从 ' + r.fallbackFrom + ' 降级' : '') + ')'
     : ('播报失败：' + (r.message || '未知错误'));
   loadStatus(false);
 };
@@ -702,6 +725,7 @@ $('saveBtn').onclick = async () => {
       maxTokens: $('chatMaxTokens').value === '' ? null : Number($('chatMaxTokens').value),
       reasoningEffort: $('chatReasoningEffort').value,
       personaStyle: $('personaStyle').value,
+      basePersona: $('basePersona').value,
       extraPersona: $('extraPersona').value,
     },
     game: {
@@ -740,6 +764,8 @@ $('saveBtn').onclick = async () => {
       emotion: {
         enabled: $('voiceEmotionEnabled').checked,
         llmTagEnabled: $('voiceLlmEmotionTag').checked,
+        inlineTags: $('voiceEmotionInlineTags').checked,
+        asrEmotionEnabled: $('voiceAsrEmotion').checked,
         intensity: Number($('voiceEmotionIntensity').value),
       },
       wakeWord: {
@@ -818,6 +844,7 @@ export function startStatusPanel(runtime, { host = '127.0.0.1', port = 8766 } = 
       if (req.method === 'GET' && url.pathname === '/api/status') {
         const snap = await runtime.statusSnapshot()
         snap.config = redactConfigForClient(snap.config)
+        snap.default_base_persona = DEFAULT_BASE_PERSONA
         jsonResponse(res, 200, snap)
         return
       }

@@ -12,7 +12,7 @@
 import crypto from 'node:crypto'
 
 import { EDGE_CHINESE_VOICES, synthesizeEdgeTts } from './edge-tts.mjs'
-import { mapEmotionForProvider } from './emotion.mjs'
+import { applyInlineEmotionTag, mapEmotionForProvider, resolveDashScopeModelProfile } from './emotion.mjs'
 import { encodePcm16ToWav } from './wav.mjs'
 import { openWebSocket } from './ws-client.mjs'
 
@@ -228,6 +228,8 @@ async function synthesizeDashScopeInferenceWss({
   format,
   sampleRate,
   speed,
+  pitch = 1.0,
+  volume = 50,
   text,
   instruct,
   timeoutMs,
@@ -305,9 +307,9 @@ async function synthesizeDashScopeInferenceWss({
       voice,
       format,
       sample_rate: sampleRate || 24000,
-      volume: 50,
+      volume,
       rate: speed,
-      pitch: 1.0,
+      pitch,
     }
     if (instruct) params.instruction = instruct
 
@@ -333,6 +335,8 @@ async function synthesizeDashScopeRealtimeWss({
   model,
   voice,
   speed,
+  pitch = 1.0,
+  volume = 50,
   text,
   instruct,
   timeoutMs,
@@ -381,8 +385,8 @@ async function synthesizeDashScopeRealtimeWss({
         response_format: 'pcm',
         sample_rate: sampleRate,
         speech_rate: speed,
-        volume: 50,
-        pitch_rate: 1.0,
+        volume,
+        pitch_rate: pitch,
       }
       if (instruct) session.instructions = instruct
       ws.sendText(JSON.stringify({
@@ -464,19 +468,35 @@ registerTtsProvider('dashscope', {
     }
     const model = (ttsConfig.model || 'qwen-audio-3.1-tts-flash').trim()
     const endpoint = (ttsConfig.baseUrl || '').trim()
-    const isRealtime = /realtime/i.test(model) || /\/realtime(\?|$)/i.test(endpoint)
-    const isQwenAudio31 = /qwen-audio-3/i.test(model)
-    const isInferenceWss = !isRealtime && (isQwenAudio31 || /cosyvoice/i.test(model) || /\/inference(\?|$)/i.test(endpoint))
-    const defaultVoice = isQwenAudio31 ? 'longanhuan_v3.1' : (/cosyvoice/i.test(model) ? 'longanyang' : 'Cherry')
-    const voice = (ttsConfig.voice || defaultVoice).trim()
+    const profile = resolveDashScopeModelProfile(model, endpoint)
+    const voice = (ttsConfig.voice || profile.defaultVoice).trim()
     const mapped = emotionEnabled
-      ? mapEmotionForProvider('dashscope', emotion, { intensity: ttsConfig.emotionIntensity })
-      : { instructions: '', rateDelta: 0 }
+      ? mapEmotionForProvider('dashscope', emotion, {
+          intensity: ttsConfig.emotionIntensity,
+          model,
+          endpoint,
+          inlineTags: ttsConfig.emotionInlineTags !== false,
+        })
+      : { instructions: '', rateDelta: 0, pitch: 1.0, volume: 50, inlineTag: '' }
     const speed = clampSpeed(ttsConfig.speed, mapped.rateDelta)
+    const pitch = Number.isFinite(mapped.pitch) ? mapped.pitch : 1.0
+    const volume = Number.isFinite(mapped.volume) ? mapped.volume : 50
+    const instruct = emotionEnabled ? (mapped.instructions || '') : ''
+    const inlineTag = emotionEnabled ? (mapped.inlineTag || '') : ''
+    const speechText = inlineTag ? applyInlineEmotionTag(text, inlineTag) : text
+    const appliedParams = {
+      family: profile.family,
+      emotion,
+      speed,
+      pitch,
+      volume,
+      hasInstruction: Boolean(instruct),
+      inlineTag,
+    }
     let format = ttsConfig.format === 'wav' ? 'wav' : 'mp3'
 
     // Route 1: DashScope Realtime WSS (`qwen3-tts-flash-realtime`, `qwen-tts-realtime`)
-    if (isRealtime && !/^https?:\/\//i.test(endpoint)) {
+    if (profile.isRealtime && !/^https?:\/\//i.test(endpoint)) {
       const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime'
       const audio = await synthesizeDashScopeRealtimeWss({
         endpoint: wsUrl,
@@ -484,17 +504,19 @@ registerTtsProvider('dashscope', {
         model,
         voice,
         speed,
-        text,
-        instruct: emotionEnabled && /instruct/i.test(model) ? mapped.instructions : '',
+        pitch,
+        volume,
+        text: speechText,
+        instruct,
         timeoutMs: ttsConfig.timeoutMs || 20000,
         signal,
         wsFactory,
       })
-      return { audio, format: 'wav', provider: 'dashscope' }
+      return { audio, format: 'wav', provider: 'dashscope', appliedParams }
     }
 
     // Route 2: DashScope Inference WSS (`qwen-audio-3.1-tts-flash` & `cosyvoice-*`)
-    if (isInferenceWss && !/^https?:\/\//i.test(endpoint)) {
+    if (profile.isInferenceWss && !/^https?:\/\//i.test(endpoint)) {
       const wsUrl = endpoint || 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
       const audio = await synthesizeDashScopeInferenceWss({
         endpoint: wsUrl,
@@ -502,31 +524,35 @@ registerTtsProvider('dashscope', {
         model,
         voice,
         format,
-        sampleRate: isQwenAudio31 ? 24000 : 22050,
+        sampleRate: profile.sampleRate,
         speed,
-        text,
-        instruct: emotionEnabled && (isQwenAudio31 || /v3|instruct/i.test(model)) ? mapped.instructions : '',
+        pitch,
+        volume,
+        text: speechText,
+        instruct,
         timeoutMs: ttsConfig.timeoutMs || 20000,
         signal,
         wsFactory,
       })
-      return { audio, format, provider: 'dashscope' }
+      return { audio, format, provider: 'dashscope', appliedParams }
     }
 
     // Route 3: HTTP REST (Qwen3-TTS multimodal-generation OR explicit Workspace SpeechSynthesizer URL)
     const sig = combineSignal(signal, ttsConfig.timeoutMs || 20000)
     let httpEndpoint = endpoint
     let body
-    if (isInferenceWss) {
+    if (profile.isInferenceWss) {
       body = {
         model,
-        input: { text },
+        input: { text: speechText },
         voice,
         format,
-        sample_rate: 22050,
+        sample_rate: profile.sampleRate,
         rate: speed,
+        pitch,
+        volume,
       }
-      if (emotionEnabled && mapped.instructions) body.instruct = mapped.instructions
+      if (instruct) body.instruct = instruct
     } else {
       if (!httpEndpoint) {
         httpEndpoint = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
@@ -537,13 +563,13 @@ registerTtsProvider('dashscope', {
       body = {
         model,
         input: {
-          text,
+          text: speechText,
           voice,
           language_type: 'Chinese',
         },
       }
-      if (emotionEnabled && mapped.instructions && /instruct/i.test(model)) {
-        body.input.instructions = mapped.instructions
+      if (instruct) {
+        body.input.instructions = instruct
       }
     }
 
@@ -568,13 +594,13 @@ registerTtsProvider('dashscope', {
     }
     const audioInfo = parsed?.output?.audio
     if (audioInfo?.data) {
-      return { audio: Buffer.from(audioInfo.data, 'base64'), format, provider: 'dashscope' }
+      return { audio: Buffer.from(audioInfo.data, 'base64'), format, provider: 'dashscope', appliedParams }
     }
     if (audioInfo?.url) {
       const dl = await fetchImpl(audioInfo.url, { signal: sig })
       if (!dl.ok) throw new Error(`下载百炼合成音频失败 (HTTP ${dl.status})`)
       const urlFmt = /\.mp3(\?|$)/i.test(audioInfo.url) ? 'mp3' : (/\.wav(\?|$)/i.test(audioInfo.url) ? 'wav' : format)
-      return { audio: Buffer.from(await dl.arrayBuffer()), format: urlFmt, provider: 'dashscope' }
+      return { audio: Buffer.from(await dl.arrayBuffer()), format: urlFmt, provider: 'dashscope', appliedParams }
     }
     throw new Error(`阿里云百炼 TTS 未返回音频：${raw.slice(0, 180)}`)
   },

@@ -16,8 +16,8 @@ import { MemoryExtractor } from './memory-extractor.mjs'
 import { clearActiveRuntime, setActiveRuntime } from './runtime-registry.mjs'
 import { startStatusPanel } from './status-panel.mjs'
 import { Store } from './store.mjs'
+import { formatUserVocalToneHint } from './voice/asr-providers.mjs'
 import { VoiceController } from './voice/voice-controller.mjs'
-import { WikiSource } from './wiki-source.mjs'
 
 export const name = 'stardew-partner'
 export const inject = ['agents']
@@ -242,7 +242,6 @@ export function apply(ctx, pluginConfig = {}) {
     timeoutMs: initialCfg.game.timeoutMs,
     probeTimeoutMs: initialCfg.game.probeTimeoutMs,
   })
-  const wiki = new WikiSource(path.join(configManager.dataDir, 'wiki-cache'))
 
   let activeAgentId = null
   const stardewSessionIds = new Set()
@@ -292,7 +291,6 @@ export function apply(ctx, pluginConfig = {}) {
     configManager,
     store,
     game,
-    wiki,
     screenshotDir: path.join(configManager.dataDir, 'screenshots'),
     judgeEvaluator: (candidate, prompt) => runLlmJudge(ctx, runtime, candidate, prompt),
     deliverEvent: async (ev) => {
@@ -329,16 +327,23 @@ export function apply(ctx, pluginConfig = {}) {
       gameObservation: runtime._lastObs,
       personaStyle: configManager.get().chat?.personaStyle || 'casual',
     }),
-    onUserUtterance: async (text) => {
+    onUserUtterance: async (text, meta = {}) => {
       const agent = await ensureStardewAgent()
       if (!agent) return
-      let outgoing = text
-      if (configManager.get().voice?.attachLiveContext !== false) {
+      const voiceCfg = configManager.get().voice || {}
+      const prefixLines = []
+      if (voiceCfg.attachLiveContext !== false) {
         const snapshot = await runtime.getQuickVoiceContextSnapshot().catch(() => '')
-        if (snapshot) {
-          outgoing = `${snapshot}\n${text}`
-        }
+        if (snapshot) prefixLines.push(snapshot)
       }
+      if (voiceCfg.emotion?.asrEmotionEnabled !== false) {
+        const toneHint = formatUserVocalToneHint({
+          emotion: meta?.userEmotion || null,
+          audioEvents: meta?.userAudioEvents || [],
+        })
+        if (toneHint) prefixLines.push(toneHint)
+      }
+      const outgoing = prefixLines.length > 0 ? `${prefixLines.join('\n')}\n${text}` : text
       const msg = makeBridgeUserMessage(outgoing)
       lastUserTextByAgent.set(String(agent.id), text)
       runtime.lastUserActivityMs = Date.now()

@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 
 import { PERSONA_STYLE_PRESETS } from '../config.mjs'
 import { AsrClient } from './asr-client.mjs'
+import { ASR_EMOTION_LABELS } from './asr-providers.mjs'
 import { DashScopeDuplexSession, supportsDashScopeDuplexStream } from './dashscope-stream.mjs'
 import { EMOTIONS, EmotionPrefixParser, inferSpeechEmotion, parseLeadingEmotionTag } from './emotion.mjs'
 import { SentenceChunker } from './stream-speaker.mjs'
@@ -61,6 +62,8 @@ export class VoiceController {
     this.lastSpokenText = ''
     this.lastEmotion = 'neutral'
     this.lastEmotionReason = ''
+    this.lastUserEmotion = null
+    this.lastUserAudioEvents = []
     this.lastTtsProvider = ''
     this.currentRms = 0
     this.peakRms = 0
@@ -164,10 +167,15 @@ export class VoiceController {
       streaming_tts: Boolean(cfg.streamingTts),
       emotion_enabled: Boolean(cfg.emotion?.enabled),
       llm_emotion_tag: Boolean(cfg.emotion?.llmTagEnabled),
+      inline_tags: cfg.emotion?.inlineTags !== false,
+      asr_emotion_enabled: cfg.emotion?.asrEmotionEnabled !== false,
       attach_live_context: cfg.attachLiveContext !== false,
       last_emotion: this.lastEmotion,
       last_emotion_label: EMOTIONS[this.lastEmotion]?.label || this.lastEmotion,
       last_emotion_reason: this.lastEmotionReason,
+      last_user_emotion: this.lastUserEmotion,
+      last_user_emotion_label: this.lastUserEmotion ? (ASR_EMOTION_LABELS[this.lastUserEmotion] || this.lastUserEmotion) : '',
+      last_user_audio_events: [...this.lastUserAudioEvents],
       last_transcript: this.lastTranscript,
       last_triggered_by: this.lastTriggeredBy,
       last_spoken: this.lastSpokenText,
@@ -428,25 +436,38 @@ export class VoiceController {
     this.state = 'transcribing'
     const t0 = this.now()
     let transcript = ''
+    let userEmotion = null
+    let userAudioEvents = []
     try {
-      transcript = await this.asr.transcribePcm16(pcmBuffer, cfg.asr)
+      if (typeof this.asr.transcribePcm16Detailed === 'function') {
+        const res = await this.asr.transcribePcm16Detailed(pcmBuffer, cfg.asr)
+        transcript = String(res?.text || '').trim()
+        userEmotion = res?.emotion || null
+        userAudioEvents = Array.isArray(res?.audioEvents) ? res.audioEvents : []
+      } else {
+        transcript = await this.asr.transcribePcm16(pcmBuffer, cfg.asr)
+      }
+      this.lastUserEmotion = userEmotion
+      this.lastUserAudioEvents = userAudioEvents
       this.lastError = null
       const elapsedMs = Math.max(0, this.now() - t0)
-      this._log('asr_ok', `[${source} · ${elapsedMs}ms] 「${transcript || '(空)'}」`)
+      const emoSuffix = userEmotion ? ` · 语气:${ASR_EMOTION_LABELS[userEmotion] || userEmotion}` : ''
+      const evSuffix = userAudioEvents.length ? ` · 声音:${userAudioEvents.join(',')}` : ''
+      this._log('asr_ok', `[${source} · ${elapsedMs}ms${emoSuffix}${evSuffix}] 「${transcript || '(空)'}」`)
     } catch (err) {
       this.lastError = err?.message || '语音识别失败'
       this._log('asr_err', `[${source}] ${this.lastError}`)
       this.state = this._followUpUntilMs > this.now() ? 'followup' : 'standby'
       return { handled: false, error: this.lastError }
     }
-    return this.handleTranscript(transcript, { source, requireWakeWord })
+    return this.handleTranscript(transcript, { source, requireWakeWord, userEmotion, userAudioEvents })
   }
 
   /**
    * Process transcribed text through wake-word / follow-up routing and forward to DSH.
    * Also callable directly from the status panel or unit tests for hardware-free verification.
    */
-  async handleTranscript(transcript, { source = 'wake_word', requireWakeWord = true } = {}) {
+  async handleTranscript(transcript, { source = 'wake_word', requireWakeWord = true, userEmotion = null, userAudioEvents = [] } = {}) {
     const cfg = this.configManager.get().voice
     const text = String(transcript || '').trim()
     this.lastTranscript = text
@@ -488,7 +509,12 @@ export class VoiceController {
       if (!triggerKind.startsWith('wake_oneshot:')) {
         this._log('send_dsh', `[${triggerKind}] 「${commandText}」`)
       }
-      await this.onUserUtterance(commandText, { source: triggerKind, rawTranscript: text })
+      await this.onUserUtterance(commandText, {
+        source: triggerKind,
+        rawTranscript: text,
+        userEmotion,
+        userAudioEvents,
+      })
     }
     return { handled: true, wakeOnly: false, command: commandText, source: triggerKind }
   }
@@ -499,6 +525,7 @@ export class VoiceController {
     const ttsCfg = {
       ...voiceCfg.tts,
       emotionIntensity: voiceCfg.emotion?.intensity ?? 1.0,
+      emotionInlineTags: voiceCfg.emotion?.inlineTags !== false,
     }
     if (voiceCfg.linkPersonaVoice && ttsCfg.provider === 'edge') {
       const styleMeta = PERSONA_STYLE_PRESETS[full.chat?.personaStyle || 'casual']
@@ -598,7 +625,11 @@ export class VoiceController {
         }
       }
       await duplex.start()
-      this._log('tts_duplex', `[dashscope/${emo.emotion}/${emo.reason}] 双向流式 WSS 已建立 (${turn.duplexPcmMode ? 'waveOut直出' : 'PCM缓冲'})`)
+      const ap = duplex.appliedParams
+      const paramSummary = ap
+        ? ` rate=${ap.speed} pitch=${ap.pitch} vol=${ap.volume} inst=${ap.hasInstruction ? 'on' : 'off'}${ap.inlineTag ? ` tag=${ap.inlineTag}` : ''}`
+        : ''
+      this._log('tts_duplex', `[dashscope/${emo.emotion}/${emo.reason}] 双向流式 WSS 已建立 (${turn.duplexPcmMode ? 'waveOut直出' : 'PCM缓冲'})${paramSummary}`)
     })().catch((err) => {
       turn.duplexFailed = true
       this.lastError = err?.message || '百炼流式 WSS 启动失败'
@@ -790,7 +821,11 @@ export class VoiceController {
       if (res?.fallbackFrom) {
         this._log('tts_fallback', `${res.fallbackFrom} 失败(${res.fallbackReason}) -> 已降级系统语音`)
       } else {
-        this._log('tts_ok', `[${this.lastTtsProvider}/${emo.emotion}/${emo.reason}] 「${cleanSentence.slice(0, 48)}」`)
+        const ap = res?.appliedParams
+        const paramSummary = ap
+          ? ` rate=${ap.speed} pitch=${ap.pitch} vol=${ap.volume} inst=${ap.hasInstruction ? 'on' : 'off'}${ap.inlineTag ? ` tag=${ap.inlineTag}` : ''}`
+          : ''
+        this._log('tts_ok', `[${this.lastTtsProvider}/${emo.emotion}/${emo.reason}${paramSummary}] 「${cleanSentence.slice(0, 48)}」`)
       }
       this.lastError = null
       return res
@@ -847,6 +882,11 @@ export class VoiceController {
       })
       this.lastTtsProvider = res?.provider || ttsCfg.provider
       this.lastError = null
+      const ap = res?.appliedParams
+      const paramSummary = ap
+        ? ` rate=${ap.speed} pitch=${ap.pitch} vol=${ap.volume} inst=${ap.hasInstruction ? 'on' : 'off'}${ap.inlineTag ? ` tag=${ap.inlineTag}` : ''}`
+        : ''
+      this._log('tts_test', `[${this.lastTtsProvider}/${emo.emotion}/${emo.reason}${paramSummary}] 「${sampleText.slice(0, 48)}」`)
       return { ok: true, emotion: emo.emotion, ...res }
     } catch (err) {
       this.lastError = err?.message || '语音测试失败'

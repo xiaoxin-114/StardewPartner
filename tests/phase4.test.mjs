@@ -174,7 +174,7 @@ test('DashScopeDuplexSession streams Inference WSS (qwen-audio-3.1-tts-flash) ov
   ws.emit('text', JSON.stringify({ header: { event: 'task-started' } }))
   assert.equal(ws.sent.length, 2)
   assert.equal(ws.sent[1].header.action, 'continue-task')
-  assert.equal(ws.sent[1].payload.input.text, '哎呀没事，')
+  assert.equal(ws.sent[1].payload.input.text, '[sighing]哎呀没事，')
 
   // Stream second chunk & incoming binary PCM frames
   session.pushText('明天再去下矿吧！')

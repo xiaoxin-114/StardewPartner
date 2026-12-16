@@ -416,29 +416,36 @@ test('Host plugin wires agent/assistant-stream to TTS & MemoryExtractor and gate
     const hostCtx = makeStrictCordisCtx(['agents'])
     const presetCtx = makeStrictCordisCtx(['tools', 'systemPrompt'])
 
-    applyPlugin(hostCtx, {
-      dataDir: dir,
-      chat: { personaStyle: 'banter', extraPersona: '叫我老王' },
-      panel: { enabled: false },
-      vision: { enabled: false },
-    })
-    applyPresetPlugin(presetCtx)
+    try {
+      applyPlugin(hostCtx, {
+        dataDir: dir,
+        chat: { personaStyle: 'banter', extraPersona: '叫我老王' },
+        panel: { enabled: false },
+        vision: { enabled: false },
+      })
+      applyPresetPlugin(presetCtx)
 
-    // 11 core tools + 2 conditional vision tools
-    assert.equal(registered.length, 13)
-    const visionReg = registered.find(r => r.tool.name === 'stardew_get_screenshot')
-    assert.ok(visionReg)
-    assert.equal(visionReg.opts.when(), false)
+      // 9 core tools (redundant wiki tools removed in v0.8.0) + 2 conditional vision tools
+      assert.equal(registered.length, 11)
+      assert.equal(registered.some(r => r.tool.name.startsWith('stardew_wiki_')), false)
+      const visionReg = registered.find(r => r.tool.name === 'stardew_get_screenshot')
+      assert.ok(visionReg)
+      assert.equal(visionReg.opts.when(), false)
 
-    // Dynamic persona addon variable resolves style preset + custom prompt cleanly
-    const addonFn = promptVars.get('stardew_persona_addon')
-    assert.equal(typeof addonFn, 'function')
-    const renderedAddon = addonFn({})
-    assert.ok(renderedAddon.includes('吐槽损友'))
-    assert.ok(renderedAddon.includes('叫我老王'))
-    assert.ok(buildPersonaAddon({ personaStyle: 'unknown' }).includes('随和搭子'))
+      // Dynamic base persona + persona addon variables resolve cleanly
+      const baseFn = promptVars.get('stardew_base_persona')
+      assert.equal(typeof baseFn, 'function')
+      assert.ok(baseFn({}).includes('陪玩搭子'))
 
-    for (const d of teardowns) d()
+      const addonFn = promptVars.get('stardew_persona_addon')
+      assert.equal(typeof addonFn, 'function')
+      const renderedAddon = addonFn({})
+      assert.ok(renderedAddon.includes('吐槽损友'))
+      assert.ok(renderedAddon.includes('叫我老王'))
+      assert.ok(buildPersonaAddon({ personaStyle: 'unknown' }).includes('随和搭子'))
+    } finally {
+      for (const d of teardowns) d()
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

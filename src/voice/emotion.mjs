@@ -1,23 +1,190 @@
 /**
- * Unified Speech Emotion Engine, LLM Emotion-Tag Stream Parser, & Multi-Vendor Emotion Mapping (v0.6.0).
+ * Unified Speech Emotion Engine, LLM Emotion-Tag Stream Parser, & Multi-Vendor Capability Profiles (v0.8.0).
  *
- * Supports TWO complementary emotion sources:
- *   1. LLM-driven opening emotion tags (`[开心]`, `[紧张]`, `[心疼]`, `[惊讶]`, etc.) parsed in real time
- *      at the start of an assistant stream and STRIPPED completely before TTS synthesis!
- *   2. Rule-based fallback from live Stardew Valley game state (late night, low HP, rainy evening)
- *      and reply text when no explicit LLM tag is present.
+ * Architecture:
+ *   1. Vendor-agnostic 8-emotion acoustic baseline (`rateDelta`, `pitchDelta`, `pitchHz`, `volumeDelta`)
+ *      and high-contrast natural-language performance directions.
+ *   2. Per-vendor / per-model-family capability profiles (e.g. DashScope `qwen-audio-3.1-*` free-style
+ *      `instruction` + optional inline paralinguistic tags, `cosyvoice-*` official fixed template,
+ *      `qwen3-tts-*-realtime` `session.update`, Doubao native emotion enum, OpenAI `instructions`, Edge SSML).
+ *   3. Streaming `EmotionPrefixParser` strips LLM opening `[情绪]` tags before TTS synthesis, with
+ *      live Stardew Valley game-state & reply-text inference as fallback.
  */
 
 export const EMOTIONS = Object.freeze({
-  neutral: { label: '自然平静', tag: '平静', rateDelta: 0.0, pitchHz: 0 },
-  excited: { label: '开心激动', tag: '开心', rateDelta: 0.06, pitchHz: 5 },
-  urgent: { label: '紧张催促', tag: '紧张', rateDelta: 0.11, pitchHz: 6 },
-  gentle: { label: '温柔轻声', tag: '温柔', rateDelta: -0.05, pitchHz: -3 },
-  playful: { label: '俏皮调侃', tag: '调侃', rateDelta: 0.04, pitchHz: 4 },
-  sympathetic: { label: '心疼安慰', tag: '心疼', rateDelta: -0.04, pitchHz: -2 },
-  surprised: { label: '惊讶感叹', tag: '惊讶', rateDelta: 0.07, pitchHz: 7 },
-  serious: { label: '冷静干练', tag: '干练', rateDelta: 0.02, pitchHz: -2 },
+  neutral: {
+    label: '自然平静',
+    tag: '平静',
+    rateDelta: 0.0,
+    pitchDelta: 0.0,
+    pitchHz: 0,
+    volumeDelta: 0,
+    inlineTag: '',
+  },
+  excited: {
+    label: '开心激动',
+    tag: '开心',
+    rateDelta: 0.09,
+    pitchDelta: 0.07,
+    pitchHz: 7,
+    volumeDelta: 9,
+    inlineTag: '[excited]',
+  },
+  urgent: {
+    label: '紧张催促',
+    tag: '紧张',
+    rateDelta: 0.16,
+    pitchDelta: 0.06,
+    pitchHz: 8,
+    volumeDelta: 11,
+    inlineTag: '',
+  },
+  gentle: {
+    label: '温柔轻声',
+    tag: '温柔',
+    rateDelta: -0.09,
+    pitchDelta: -0.05,
+    pitchHz: -5,
+    volumeDelta: -10,
+    inlineTag: '',
+  },
+  playful: {
+    label: '俏皮调侃',
+    tag: '调侃',
+    rateDelta: 0.06,
+    pitchDelta: 0.05,
+    pitchHz: 5,
+    volumeDelta: 4,
+    inlineTag: '[giggles]',
+  },
+  sympathetic: {
+    label: '心疼安慰',
+    tag: '心疼',
+    rateDelta: -0.08,
+    pitchDelta: -0.06,
+    pitchHz: -5,
+    volumeDelta: -8,
+    inlineTag: '[sighing]',
+  },
+  surprised: {
+    label: '惊讶感叹',
+    tag: '惊讶',
+    rateDelta: 0.08,
+    pitchDelta: 0.09,
+    pitchHz: 9,
+    volumeDelta: 8,
+    inlineTag: '[gasp]',
+  },
+  serious: {
+    label: '冷静干练',
+    tag: '干练',
+    rateDelta: 0.03,
+    pitchDelta: -0.05,
+    pitchHz: -4,
+    volumeDelta: 2,
+    inlineTag: '',
+  },
 })
+
+const FREE_STYLE_INSTRUCTIONS = Object.freeze({
+  neutral: '像熟人语音连麦一样松弛自然地说话，语速平稳，不要播音腔。',
+  excited: '用非常开心、雀跃兴奋、明显带笑意和上扬尾音的语气说，声音明亮有活力，像替好朋友抽中大奖一样高兴！',
+  urgent: '用急促、紧迫、焦急提醒的语气说，语速偏快、吐字短促有力、重音明显，像眼看要晕倒或关门了赶紧喊住对方。',
+  gentle: '用温柔轻柔、缓慢、温暖舒缓的气声陪伴语气说，声线放轻放低，像深夜雨天轻声安抚熟人。',
+  playful: '用灵动俏皮、眉飞色舞、带着明显笑意和善意调侃的熟人损友口吻说，语调活泼有抑扬顿挫。',
+  sympathetic: '用明显心疼、惋惜、低落温柔的安慰语气说，语速放慢、带一点轻叹和共情，像真切替对方难过。',
+  surprised: '用吃惊、倒吸一口气、音调突然拔高并带感叹的生动口吻说，表现出非常意外。',
+  serious: '用冷静沉稳、干脆利落、低沉笃定的语气直接说重点，不拖泥带水。',
+})
+
+// Official Alibaba Bailian CosyVoice Instruct fixed sentence template (requires trailing Chinese period).
+const COSYVOICE_INSTRUCTIONS = Object.freeze({
+  neutral: '你正在进行闲聊互动，你说话的情感是neutral。',
+  excited: '你正在进行闲聊互动，你说话的情感是happy。',
+  urgent: '你正在进行闲聊互动，你说话的情感是fearful。',
+  gentle: '你正在进行闲聊互动，你说话的情感是neutral。',
+  playful: '你正在进行闲聊互动，你说话的情感是happy。',
+  sympathetic: '你正在进行闲聊互动，你说话的情感是sad。',
+  surprised: '你正在进行闲聊互动，你说话的情感是surprised。',
+  serious: '你正在进行闲聊互动，你说话的情感是neutral。',
+})
+
+/**
+ * Resolve model-family capability profile for Alibaba Cloud Bailian / DashScope TTS models.
+ * Keeps vendor/model specifics encapsulated in one table instead of scattered regex branches.
+ */
+export function resolveDashScopeModelProfile(model = '', endpoint = '') {
+  const m = String(model || 'qwen-audio-3.1-tts-flash').trim()
+  const ep = String(endpoint || '').trim()
+  const isRealtime = /realtime/i.test(m) || /\/realtime(\?|$)/i.test(ep)
+  const isQwenAudio31 = /qwen-audio-3/i.test(m)
+  const isCosyVoice = /cosyvoice/i.test(m)
+  const isHttpEndpoint = /^https?:\/\//i.test(ep)
+
+  if (isRealtime) {
+    return {
+      family: 'qwen-realtime',
+      model: m,
+      isRealtime: true,
+      isInferenceWss: false,
+      supportsDuplex: !isHttpEndpoint,
+      supportsFreeInstruction: /instruct/i.test(m),
+      supportsCosyVoiceInstruction: false,
+      supportsInlineTags: false,
+      defaultVoice: 'Cherry',
+      sampleRate: 24000,
+    }
+  }
+  if (isQwenAudio31) {
+    return {
+      family: 'qwen-audio-3.1',
+      model: m,
+      isRealtime: false,
+      isInferenceWss: true,
+      supportsDuplex: !isHttpEndpoint,
+      supportsFreeInstruction: true,
+      supportsCosyVoiceInstruction: false,
+      supportsInlineTags: true,
+      defaultVoice: 'longanhuan_v3.1',
+      sampleRate: 24000,
+    }
+  }
+  if (isCosyVoice || /\/inference(\?|$)/i.test(ep)) {
+    return {
+      family: 'cosyvoice',
+      model: m,
+      isRealtime: false,
+      isInferenceWss: true,
+      supportsDuplex: !isHttpEndpoint,
+      supportsFreeInstruction: false,
+      supportsCosyVoiceInstruction: /v2|v3|instruct/i.test(m),
+      supportsInlineTags: false,
+      defaultVoice: 'longanyang',
+      sampleRate: 22050,
+    }
+  }
+  return {
+    family: 'qwen-http',
+    model: m,
+    isRealtime: false,
+    isInferenceWss: false,
+    supportsDuplex: false,
+    supportsFreeInstruction: /instruct/i.test(m),
+    supportsCosyVoiceInstruction: false,
+    supportsInlineTags: false,
+    defaultVoice: 'Cherry',
+    sampleRate: 24000,
+  }
+}
+
+/** Prepend a supported inline paralinguistic/emotion tag once without duplicating if already present. */
+export function applyInlineEmotionTag(text, inlineTag = '') {
+  const s = String(text || '').trim()
+  const tag = String(inlineTag || '').trim()
+  if (!s || !tag) return s
+  if (s.startsWith(tag)) return s
+  return `${tag}${s}`
+}
 
 const TAG_ALIAS_MAP = Object.freeze({
   平静: 'neutral',
@@ -127,7 +294,6 @@ export class EmotionPrefixParser {
       this._buf = ''
       return { decided: true, emotion: null, text: out }
     }
-    // Leading bracket detected: wait for closing bracket (up to 16 chars safety cap)
     const closeIdx = Math.max(trimmedStart.indexOf(']'), trimmedStart.indexOf('】'))
     if (closeIdx > 0) {
       this._decided = true
@@ -138,7 +304,6 @@ export class EmotionPrefixParser {
       return { decided: true, emotion: this.emotion, text: parsed.text }
     }
     if (trimmedStart.length > 16) {
-      // Not a short emotion tag; release raw text immediately
       this._decided = true
       const out = this._buf
       this._buf = ''
@@ -204,43 +369,66 @@ export function inferSpeechEmotion({
 }
 
 /**
- * Translate canonical emotion into vendor-specific TTS parameters.
- * Unsupported providers degrade gracefully to speed/prosody adjustments.
+ * Translate canonical emotion into vendor- & model-family-specific TTS parameters.
+ * Unsupported providers degrade gracefully to 3D prosody adjustments (`rateDelta`, `pitch`, `volume`).
  */
-export function mapEmotionForProvider(providerId, emotion = 'neutral', { intensity = 1.0 } = {}) {
+export function mapEmotionForProvider(
+  providerId,
+  emotion = 'neutral',
+  { intensity = 1.0, model = '', endpoint = '', inlineTags = true } = {},
+) {
   const key = Object.prototype.hasOwnProperty.call(EMOTIONS, emotion) ? emotion : 'neutral'
   const meta = EMOTIONS[key]
   const scale = Math.max(0.4, Math.min(1.5, Number(intensity) || 1.0))
   const rateDelta = Number((meta.rateDelta * scale).toFixed(3))
+  const pitch = Number(Math.max(0.86, Math.min(1.16, 1.0 + meta.pitchDelta * scale)).toFixed(2))
   const pitchHz = Math.round(meta.pitchHz * scale)
+  const volume = Math.round(Math.max(28, Math.min(78, 50 + meta.volumeDelta * scale)))
 
   if (providerId === 'doubao') {
     const doubaoMap = {
       neutral: { emotion: 'neutral', emotion_scale: 3.0 },
-      excited: { emotion: 'happy', emotion_scale: Math.min(5, Number((4.2 * scale).toFixed(1))) },
-      urgent: { emotion: 'excited', emotion_scale: Math.min(5, Number((4.4 * scale).toFixed(1))) },
-      gentle: { emotion: 'gentle', emotion_scale: Math.min(5, Number((3.8 * scale).toFixed(1))) },
-      playful: { emotion: 'happy', emotion_scale: Math.min(5, Number((3.6 * scale).toFixed(1))) },
-      sympathetic: { emotion: 'sad', emotion_scale: Math.min(5, Number((3.5 * scale).toFixed(1))) },
-      surprised: { emotion: 'surprised', emotion_scale: Math.min(5, Number((4.2 * scale).toFixed(1))) },
+      excited: { emotion: 'happy', emotion_scale: Math.min(5, Number((4.4 * scale).toFixed(1))) },
+      urgent: { emotion: 'excited', emotion_scale: Math.min(5, Number((4.6 * scale).toFixed(1))) },
+      gentle: { emotion: 'gentle', emotion_scale: Math.min(5, Number((4.0 * scale).toFixed(1))) },
+      playful: { emotion: 'happy', emotion_scale: Math.min(5, Number((3.8 * scale).toFixed(1))) },
+      sympathetic: { emotion: 'sad', emotion_scale: Math.min(5, Number((3.8 * scale).toFixed(1))) },
+      surprised: { emotion: 'surprised', emotion_scale: Math.min(5, Number((4.4 * scale).toFixed(1))) },
       serious: { emotion: 'neutral', emotion_scale: 3.0 },
     }
-    return { ...doubaoMap[key], rateDelta, pitchHz }
+    return { ...doubaoMap[key], rateDelta, pitch, pitchHz, volume, inlineTag: '' }
   }
 
-  if (providerId === 'openai' || providerId === 'dashscope') {
-    const instructMap = {
-      neutral: '用自然轻松、像熟人语音连麦聊天的口吻说，不要播音腔。',
-      excited: '用开心、雀跃、明显带笑意的语气自然表达，像替好朋友高兴一样。',
-      urgent: '用略带紧迫和关切的提醒语气，语速稍快、重点突出、清晰自然。',
-      gentle: '用温柔、舒缓、让人放松的轻声陪伴语气说话。',
-      playful: '用轻松俏皮、带一点善意调侃和笑意的熟人损友语气说话。',
-      sympathetic: '用带着心疼、体贴和安慰的柔和语气说话，让对方觉得被照顾。',
-      surprised: '用明显惊讶、眼前一亮或略带感叹的生动口吻说话。',
-      serious: '用干练、利落、清晰直接的语气说话。',
+  if (providerId === 'dashscope') {
+    const profile = resolveDashScopeModelProfile(model, endpoint)
+    let instructions = ''
+    if (profile.supportsCosyVoiceInstruction) {
+      instructions = COSYVOICE_INSTRUCTIONS[key] || COSYVOICE_INSTRUCTIONS.neutral
+    } else if (profile.supportsFreeInstruction) {
+      instructions = FREE_STYLE_INSTRUCTIONS[key] || FREE_STYLE_INSTRUCTIONS.neutral
     }
-    return { instructions: instructMap[key], rateDelta, pitchHz }
+    const inlineTag = inlineTags && profile.supportsInlineTags ? (meta.inlineTag || '') : ''
+    return {
+      instructions,
+      rateDelta,
+      pitch,
+      pitchHz,
+      volume,
+      inlineTag,
+      profile,
+    }
   }
 
-  return { rateDelta, pitchHz }
+  if (providerId === 'openai') {
+    return {
+      instructions: FREE_STYLE_INSTRUCTIONS[key] || FREE_STYLE_INSTRUCTIONS.neutral,
+      rateDelta,
+      pitch,
+      pitchHz,
+      volume,
+      inlineTag: '',
+    }
+  }
+
+  return { rateDelta, pitch, pitchHz, volume, inlineTag: '' }
 }
