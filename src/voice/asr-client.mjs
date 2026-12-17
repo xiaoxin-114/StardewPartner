@@ -58,6 +58,7 @@ export class AsrClient {
           emotion: res?.emotion || null,
           audioEvents: Array.isArray(res?.audioEvents) ? res.audioEvents : [],
           language: res?.language || null,
+          ...(res?.rawDebug ? { rawDebug: res.rawDebug } : {}),
         }
       }
       const text = await provider.transcribe({

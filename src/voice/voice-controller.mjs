@@ -438,12 +438,14 @@ export class VoiceController {
     let transcript = ''
     let userEmotion = null
     let userAudioEvents = []
+    let rawDebug = ''
     try {
       if (typeof this.asr.transcribePcm16Detailed === 'function') {
         const res = await this.asr.transcribePcm16Detailed(pcmBuffer, cfg.asr)
         transcript = String(res?.text || '').trim()
         userEmotion = res?.emotion || null
         userAudioEvents = Array.isArray(res?.audioEvents) ? res.audioEvents : []
+        rawDebug = res?.rawDebug || ''
       } else {
         transcript = await this.asr.transcribePcm16(pcmBuffer, cfg.asr)
       }
@@ -453,7 +455,8 @@ export class VoiceController {
       const elapsedMs = Math.max(0, this.now() - t0)
       const emoSuffix = userEmotion ? ` · 语气:${ASR_EMOTION_LABELS[userEmotion] || userEmotion}` : ''
       const evSuffix = userAudioEvents.length ? ` · 声音:${userAudioEvents.join(',')}` : ''
-      this._log('asr_ok', `[${source} · ${elapsedMs}ms${emoSuffix}${evSuffix}] 「${transcript || '(空)'}」`)
+      const debugSuffix = (!transcript && rawDebug) ? ` raw=${rawDebug}` : ''
+      this._log('asr_ok', `[${source} · ${elapsedMs}ms${emoSuffix}${evSuffix}] 「${transcript || '(空)'}」${debugSuffix}`)
     } catch (err) {
       this.lastError = err?.message || '语音识别失败'
       this._log('asr_err', `[${source}] ${this.lastError}`)

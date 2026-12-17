@@ -241,10 +241,7 @@ registerAsrProvider('dashscope', {
             {
               role: 'user',
               content: [
-                {
-                  type: 'input_audio',
-                  input_audio: { data: audioDataUrl },
-                },
+                { audio: audioDataUrl },
               ],
             },
           ],
@@ -309,8 +306,14 @@ registerAsrProvider('dashscope', {
     let rawText = ''
     if (Array.isArray(content)) {
       rawText = content.map(b => b?.text || '').join('').trim()
-    } else {
-      rawText = String(content || parsed?.text || '').trim()
+    } else if (typeof content === 'string') {
+      rawText = content.trim()
+    }
+    if (!rawText && Array.isArray(parsed?.output?.sentences)) {
+      rawText = parsed.output.sentences.map(s => s?.text || '').join('').trim()
+    }
+    if (!rawText) {
+      rawText = String(parsed?.output?.text || parsed?.output?.transcript || parsed?.text || '').trim()
     }
     const tagParsed = parseSenseVoiceTags(rawText)
     const meta = extractDashScopeAsrMeta(parsed)
@@ -319,6 +322,7 @@ registerAsrProvider('dashscope', {
       emotion: meta.emotion || tagParsed.emotion || null,
       audioEvents: tagParsed.audioEvents,
       language: meta.language || tagParsed.language || null,
+      ...(tagParsed.text ? {} : { rawDebug: raw.slice(0, 240) }),
     }
   },
   async transcribe(opts) {
