@@ -257,6 +257,8 @@ test('ASR emotion parsing: Bailian qwen3-asr-flash annotations & SenseVoiceSmall
   assert.equal(nativeCalls[0].body.model, 'qwen-audio-3.1-asr-flash')
   assert.equal(nativeCalls[0].body.input.messages[0].role, 'system')
   assert.equal(nativeCalls[0].body.input.messages[1].content[0].type, 'input_audio')
+  assert.equal(nativeCalls[0].body.parameters.format, 'wav')
+  assert.equal(nativeCalls[0].body.parameters.sample_rate, 16000)
   assert.equal(nativeCalls[0].body.parameters.asr_options.enable_itn, true)
   assert.equal(res31.text, '帮我看看明天是不是阿比盖尔生日')
   assert.equal(res31.emotion, 'happy')

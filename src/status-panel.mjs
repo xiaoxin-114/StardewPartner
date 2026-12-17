@@ -612,7 +612,7 @@ $('presetDoubaoV3').onclick = () => {
 $('presetDashscopeRealtime').onclick = () => {
   $('asrProvider').value = 'dashscope';
   $('asrBaseUrl').value = '';
-  $('asrModel').value = 'qwen3-asr-flash';
+  $('asrModel').value = 'qwen-audio-3.1-asr-flash';
   $('ttsProvider').value = 'dashscope';
   $('ttsBaseUrl').value = '';
   $('ttsModel').value = 'qwen-audio-3.1-tts-flash';
@@ -620,7 +620,7 @@ $('presetDashscopeRealtime').onclick = () => {
   $('ttsFormat').value = 'mp3';
   syncProviderVisibility();
   $('saveMsg').style.color = 'var(--warn)';
-  $('saveMsg').textContent = '已填入百炼 qwen-audio-3.1-tts-flash 参数（走 /api-ws/v1/inference，默认 3.1 音色 longanhuan_v3.1，填入 DashScope API Key 后点保存）';
+  $('saveMsg').textContent = '已填入百炼 3.1 套件（qwen-audio-3.1-asr-flash + qwen-audio-3.1-tts-flash / longanhuan_v3.1，填入 DashScope API Key 后点保存）';
 };
 $('presetDashscopeCosy').onclick = () => {
   $('asrProvider').value = 'dashscope';

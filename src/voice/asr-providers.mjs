@@ -250,6 +250,8 @@ registerAsrProvider('dashscope', {
           ],
         },
         parameters: {
+          format: 'wav',
+          sample_rate: 16000,
           asr_options: {
             enable_itn: true,
             ...(asrConfig?.language ? { language: asrConfig.language } : {}),
