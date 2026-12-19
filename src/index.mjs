@@ -65,10 +65,25 @@ function parseProviderModel(spec) {
   return { provider: spec.slice(0, idx).trim(), model: spec.slice(idx + 1).trim() }
 }
 
-async function resolveSupportedReasoningEffort(llm, provider, model, wanted = 'off') {
-  if (!wanted || !llm || typeof llm.getModel !== 'function') return null
+async function lookupModelInfo(llm, provider, model) {
+  if (!llm || !provider || !model) return null
+  if (typeof llm.getModel === 'function') {
+    const direct = await llm.getModel(provider, model)
+    if (direct) return direct
+  }
+  if (typeof llm.listModels === 'function') {
+    const list = await llm.listModels(provider)
+    if (Array.isArray(list)) {
+      return list.find(m => m && (m.id === model || m.model === model)) || null
+    }
+  }
+  return null
+}
+
+export async function resolveSupportedReasoningEffort(llm, provider, model, wanted = 'off') {
+  if (!wanted || !llm) return null
   try {
-    const info = await llm.getModel(provider, model)
+    const info = await lookupModelInfo(llm, provider, model)
     const efforts = info?.reasoning?.efforts
     if (!Array.isArray(efforts) || efforts.length === 0) return null
     const ids = efforts.map(e => (typeof e === 'string' ? e : e?.id)).filter(Boolean)
@@ -330,6 +345,7 @@ export function apply(ctx, pluginConfig = {}) {
     onUserUtterance: async (text, meta = {}) => {
       const agent = await ensureStardewAgent()
       if (!agent) return
+      await syncAgentReasoningEffort(agent)
       const voiceCfg = configManager.get().voice || {}
       const prefixLines = []
       if (voiceCfg.attachLiveContext !== false) {
@@ -370,6 +386,33 @@ export function apply(ctx, pluginConfig = {}) {
     }
   }
 
+  /**
+   * Apply configured `chat.reasoningEffort` BEFORE step preparation via `agent.model.select()`.
+   * DSH (>=0.3.0) freezes `reasoningEffort` during step preparation and throws if `agent/request`
+   * attempts to mutate it afterwards.
+   */
+  async function syncAgentReasoningEffort(agent) {
+    if (!agent || !isTrackedStardew(agent)) return
+    const wanted = configManager.get().chat?.reasoningEffort
+    if (!wanted) return
+    const modelApi = agent.model
+    if (!modelApi || typeof modelApi.current !== 'function' || typeof modelApi.select !== 'function') return
+    try {
+      const cur = modelApi.current()
+      if (!cur?.provider || !cur?.model) return
+      const llmSvc = getOptionalService(ctx, 'llm')
+      const resolvedEffort = await resolveSupportedReasoningEffort(llmSvc, cur.provider, cur.model, wanted)
+      if (!resolvedEffort || cur.reasoningEffort === resolvedEffort) return
+      modelApi.select({
+        provider: cur.provider,
+        model: cur.model,
+        reasoningEffort: resolvedEffort,
+      })
+    } catch {
+      // Best-effort pre-step selection; never crash session lifecycle
+    }
+  }
+
   function bindStardewAgent(agent) {
     const sid = String(agent.id)
     stardewSessionIds.add(sid)
@@ -377,9 +420,12 @@ export function apply(ctx, pluginConfig = {}) {
     runtime.activeSessionId = sid
     runtime.dshBusy = agent.status === 'running'
     injectInitialBrief(agent)
+    void syncAgentReasoningEffort(agent)
   }
 
-  // Apply configured `temperature`, `maxTokens`, and optional `reasoningEffort` ONLY to `stardew-partner` sessions.
+  // Apply configured `temperature` and `maxTokens` ONLY to `stardew-partner` sessions.
+  // NOTE: Do NOT mutate `reasoningEffort` here — DSH locks model selection during step preparation
+  // and requires `agent.model.select()` before step preparation instead (`syncAgentReasoningEffort`).
   ctx.on('agent/request', async ({ agent }, next) => {
     const base = await next()
     if (!base || typeof base !== 'object') return base
@@ -396,33 +442,6 @@ export function apply(ctx, pluginConfig = {}) {
     }
     if (cfg.chat.maxTokens !== null && cfg.chat.maxTokens !== undefined) {
       patched.maxTokens = cfg.chat.maxTokens
-    }
-    if (cfg.chat.reasoningEffort && base.provider && base.model) {
-      const wanted = cfg.chat.reasoningEffort
-      const llmSvc = getOptionalService(ctx, 'llm')
-      let resolvedEffort = wanted
-      try {
-        const info = typeof llmSvc?.getModel === 'function'
-          ? await llmSvc.getModel(base.provider, base.model)
-          : null
-        const efforts = info?.reasoning?.efforts
-        if (Array.isArray(efforts) && efforts.length > 0) {
-          const ids = efforts.map(e => (typeof e === 'string' ? e : e?.id)).filter(Boolean)
-          if (ids.includes(wanted)) {
-            resolvedEffort = wanted
-          } else if (wanted === 'off' && ids.length > 0) {
-            // Fall back to the lowest selectable effort if this model cannot disable thinking completely
-            resolvedEffort = ids[0]
-          } else {
-            resolvedEffort = null
-          }
-        }
-      } catch {
-        // If metadata lookup isn't supported, keep wanted value only when explicitly set
-      }
-      if (resolvedEffort) {
-        patched.reasoningEffort = resolvedEffort
-      }
     }
     return patched
   })
@@ -509,6 +528,7 @@ export function apply(ctx, pluginConfig = {}) {
     runtime.activeSessionId = String(agent.id)
     runtime.dshBusy = agent.status === 'running'
     if (agent.status === 'idle') {
+      void syncAgentReasoningEffort(agent)
       void runtime.flushPendingEvents()
     }
   })
@@ -521,6 +541,7 @@ export function apply(ctx, pluginConfig = {}) {
       runtime.lastUserActivityMs = Date.now()
       const text = extractUserText(message)
       if (text) lastUserTextByAgent.set(String(agent.id), text)
+      void syncAgentReasoningEffort(agent)
     }
   })
 
@@ -589,6 +610,12 @@ export function apply(ctx, pluginConfig = {}) {
       scheduleNextPoll()
     }, 1500)
 
+    const unsubConfigEffort = configManager.onChange(() => {
+      if (disposed) return
+      const live = resolveLiveAgent()
+      if (live) void syncAgentReasoningEffort(live)
+    })
+
     const panelCfg = configManager.get().panel
     if (panelCfg.enabled) {
       startStatusPanel(runtime, { host: panelCfg.host, port: panelCfg.port })
@@ -607,6 +634,7 @@ export function apply(ctx, pluginConfig = {}) {
 
     return () => {
       disposed = true
+      unsubConfigEffort?.()
       clearTimeout(bootTimer)
       clearTimeout(pollTimer)
       clearInterval(flushTimer)

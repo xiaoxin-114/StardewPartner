@@ -6,6 +6,7 @@ import test from 'node:test'
 
 import { StardewRuntime } from '../src/companion-loop.mjs'
 import { ConfigManager, DEFAULT_BASE_PERSONA, normalizeConfig, resolveBasePersona } from '../src/config.mjs'
+import { apply as applyHostPlugin, resolveSupportedReasoningEffort } from '../src/index.mjs'
 import { startStatusPanel } from '../src/status-panel.mjs'
 import { Store } from '../src/store.mjs'
 import { createStardewTools } from '../src/tools.mjs'
@@ -345,6 +346,84 @@ test('Editable default basePersona, deduplicated cordis.patch.yml, 9 core tools,
     } finally {
       await panel.close()
       runtime.dispose()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('reasoningEffort uses agent.model.select() via llm.listModels() before step preparation and never mutates agent/request', async () => {
+  // 1. resolveSupportedReasoningEffort supports real DSH llm.listModels(provider)
+  const fakeLlm = {
+    async listModels(provider) {
+      if (provider === 'zai') {
+        return [{ id: 'glm-5.3-flash', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }]
+      }
+      if (provider === 'deepseek-official') {
+        return [{ id: 'deepseek-v4-flash', reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] } }]
+      }
+      return []
+    },
+  }
+  assert.equal(await resolveSupportedReasoningEffort(fakeLlm, 'zai', 'glm-5.3-flash', 'off'), 'low')
+  assert.equal(await resolveSupportedReasoningEffort(fakeLlm, 'deepseek-official', 'deepseek-v4-flash', 'off'), 'off')
+  assert.equal(await resolveSupportedReasoningEffort(fakeLlm, 'zai', 'glm-5.3-flash', 'minimal'), null)
+
+  // 2. Host plugin applies reasoningEffort via agent.model.select() and NEVER mutates reasoningEffort in agent/request
+  const dir = makeTempDir()
+  try {
+    const listeners = new Map()
+    const teardowns = []
+    const modelSelections = []
+    let currentSelection = { provider: 'zai', model: 'glm-5.3-flash', reasoningEffort: 'high' }
+    const agent = {
+      id: 'sess-effort-1',
+      status: 'idle',
+      session: { header: { id: 'sess-effort-1', agentPreset: 'stardew-partner' } },
+      model: {
+        current: () => ({ ...currentSelection }),
+        select: (sel) => {
+          modelSelections.push(sel)
+          currentSelection = { ...sel }
+        },
+      },
+      inject() {},
+      followup() {},
+    }
+    const ctx = {
+      agents: { get: () => agent, list: () => [agent], create: async () => agent },
+      get: name => (name === 'llm' ? fakeLlm : undefined),
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, [])
+        listeners.get(ev).push(fn)
+      },
+      effect(fn) {
+        const d = fn()
+        if (typeof d === 'function') teardowns.push(d)
+      },
+    }
+    try {
+      applyHostPlugin(ctx, {
+        dataDir: dir,
+        chat: { temperature: 0.6, reasoningEffort: 'off' },
+        panel: { enabled: false },
+      })
+      // Allow async bindStardewAgent -> syncAgentReasoningEffort to settle
+      await new Promise(r => setTimeout(r, 20))
+      assert.equal(modelSelections.length, 1)
+      assert.deepEqual(modelSelections[0], { provider: 'zai', model: 'glm-5.3-flash', reasoningEffort: 'low' })
+
+      // Verify agent/request keeps base.reasoningEffort completely untouched (no DSH step-preparation violation!)
+      const reqHandler = listeners.get('agent/request')[0]
+      const out = await reqHandler({ agent }, async () => ({
+        provider: 'zai',
+        model: 'glm-5.3-flash',
+        reasoningEffort: 'low',
+      }))
+      assert.equal(out.temperature, 0.6)
+      assert.equal(out.reasoningEffort, 'low')
+    } finally {
+      for (const d of teardowns) d()
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
